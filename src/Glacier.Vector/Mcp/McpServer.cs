@@ -59,7 +59,7 @@ namespace Glacier.Vector.Mcp
             {
                 return v.Build >= 0 ? $"{v.Major}.{v.Minor}.{v.Build}" : $"{v.Major}.{v.Minor}.0";
             }
-            return "1.3.1";
+            return "1.3.2";
         }
 
         private void Log(string message)
