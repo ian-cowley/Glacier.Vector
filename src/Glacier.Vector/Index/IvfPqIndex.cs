@@ -5,6 +5,8 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Vector.Compute;
@@ -172,11 +174,7 @@ public sealed unsafe class IvfPqIndex : IDisposable
                         int nearestK = FindNearestCoarseCentroid(vec);
 
                         centroidCounts[nearestK]++;
-                        int offset = nearestK * Dimensions;
-                        for (int d = 0; d < Dimensions; d++)
-                        {
-                            centroidSums[offset + d] += vec[d];
-                        }
+                        AccumulateVector(centroidSums.AsSpan(nearestK * Dimensions, Dimensions), vec);
                     }
 
                     UpdateCentroidsFromSums(centroidSums, centroidCounts);
@@ -218,11 +216,7 @@ public sealed unsafe class IvfPqIndex : IDisposable
                                     int nearestK = FindNearestCoarseCentroid(vec);
 
                                     localCounts[nearestK]++;
-                                    int offset = nearestK * dims;
-                                    for (int d = 0; d < dims; d++)
-                                    {
-                                        localSums[offset + d] += vec[d];
-                                    }
+                                    AccumulateVector(localSums.AsSpan(nearestK * dims, dims), vec);
                                 }
                             });
 
@@ -236,10 +230,7 @@ public sealed unsafe class IvfPqIndex : IDisposable
                                 {
                                     centroidCounts[k] += localCounts[k];
                                 }
-                                for (int idx = 0; idx < centroidFloatLen; idx++)
-                                {
-                                    centroidSums[idx] += localSums[idx];
-                                }
+                                AccumulateVector(centroidSums.AsSpan(0, centroidFloatLen), localSums.AsSpan(0, centroidFloatLen));
                             }
 
                             UpdateCentroidsFromSums(centroidSums, centroidCounts);
@@ -272,11 +263,54 @@ public sealed unsafe class IvfPqIndex : IDisposable
             {
                 int offset = k * Dimensions;
                 float invCount = 1.0f / count;
-                for (int d = 0; d < Dimensions; d++)
-                {
-                    _coarseCentroids[offset + d] = centroidSums[offset + d] * invCount;
-                }
+                ScaleInto(centroidSums.AsSpan(offset, Dimensions), _coarseCentroids.AsSpan(offset, Dimensions), invCount);
             }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AccumulateVector(Span<float> dst, ReadOnlySpan<float> src)
+    {
+        int len = dst.Length;
+        int i = 0;
+        fixed (float* pDst = dst)
+        fixed (float* pSrc = src)
+        {
+            if (Avx512F.IsSupported && len >= 16)
+            {
+                for (; i <= len - 16; i += 16)
+                    Vector512.Store(Avx512F.Add(Vector512.Load(pDst + i), Vector512.Load(pSrc + i)), pDst + i);
+            }
+            else if (Avx2.IsSupported && len >= 8)
+            {
+                for (; i <= len - 8; i += 8)
+                    Vector256.Store(Avx.Add(Vector256.Load(pDst + i), Vector256.Load(pSrc + i)), pDst + i);
+            }
+            for (; i < len; i++) pDst[i] += pSrc[i];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ScaleInto(ReadOnlySpan<float> src, Span<float> dst, float scale)
+    {
+        int len = dst.Length;
+        int i = 0;
+        fixed (float* pSrc = src)
+        fixed (float* pDst = dst)
+        {
+            if (Avx512F.IsSupported && len >= 16)
+            {
+                var vs = Vector512.Create(scale);
+                for (; i <= len - 16; i += 16)
+                    Vector512.Store(Avx512F.Multiply(Vector512.Load(pSrc + i), vs), pDst + i);
+            }
+            else if (Avx2.IsSupported && len >= 8)
+            {
+                var vs = Vector256.Create(scale);
+                for (; i <= len - 8; i += 8)
+                    Vector256.Store(Avx.Multiply(Vector256.Load(pSrc + i), vs), pDst + i);
+            }
+            for (; i < len; i++) pDst[i] = pSrc[i] * scale;
         }
     }
 
@@ -507,32 +541,56 @@ public sealed unsafe class IvfPqIndex : IDisposable
                 // 3. Scan quantized vectors in top-nprobe inverted lists using LUT and ValueMaxHeap
                 var globalQueue = new ValueMaxHeap(globalHeapBuf);
                 int mCount = SubVectorCount;
+                float worstDist = float.MinValue;
 
-                while (topCentroids.TryDequeue(out int listId, out _))
+                fixed (float* pLut = lut)
                 {
-                    ReadOnlySpan<int> ids = CollectionsMarshal.AsSpan(_invertedIds[listId]);
-                    ReadOnlySpan<byte> codes = CollectionsMarshal.AsSpan(_invertedCodes[listId]);
-                    int listCount = ids.Length;
-
-                    for (int i = 0; i < listCount; i++)
+                    while (topCentroids.TryDequeue(out int listId, out _))
                     {
-                        int id = ids[i];
-                        ReadOnlySpan<byte> code = codes.Slice(i * mCount, mCount);
+                        ReadOnlySpan<int> ids = CollectionsMarshal.AsSpan(_invertedIds[listId]);
+                        ReadOnlySpan<byte> codes = CollectionsMarshal.AsSpan(_invertedCodes[listId]);
+                        int listCount = ids.Length;
+                        if (listCount == 0) continue;
 
-                        float dist = 0f;
-                        for (int m = 0; m < mCount; m++)
+                        fixed (int* pIds = ids)
+                        fixed (byte* pCodes = codes)
                         {
-                            dist += lut[m * 256 + code[m]];
-                        }
+                            for (int i = 0; i < listCount; i++)
+                            {
+                                byte* pCode = pCodes + (nint)i * mCount;
+                                float d0 = 0f, d1 = 0f, d2 = 0f, d3 = 0f;
+                                float* lutPtr = pLut;
+                                int m = 0;
 
-                        if (globalQueue.Count < topK)
-                        {
-                            globalQueue.Enqueue(id, dist);
-                        }
-                        else if (globalQueue.Peek(out _, out float worstDist) && dist < worstDist)
-                        {
-                            globalQueue.TryDequeue(out _, out _);
-                            globalQueue.Enqueue(id, dist);
+                                for (; m <= mCount - 4; m += 4, lutPtr += 1024)
+                                {
+                                    d0 += lutPtr[pCode[m]];
+                                    d1 += lutPtr[256 + pCode[m + 1]];
+                                    d2 += lutPtr[512 + pCode[m + 2]];
+                                    d3 += lutPtr[768 + pCode[m + 3]];
+                                }
+
+                                float dist = (d0 + d1) + (d2 + d3);
+                                for (; m < mCount; m++, lutPtr += 256)
+                                {
+                                    dist += lutPtr[pCode[m]];
+                                }
+
+                                if (globalQueue.Count < topK)
+                                {
+                                    globalQueue.Enqueue(pIds[i], dist);
+                                    if (globalQueue.Count == topK)
+                                    {
+                                        globalQueue.Peek(out _, out worstDist);
+                                    }
+                                }
+                                else if (dist < worstDist)
+                                {
+                                    globalQueue.TryDequeue(out _, out _);
+                                    globalQueue.Enqueue(pIds[i], dist);
+                                    globalQueue.Peek(out _, out worstDist);
+                                }
+                            }
                         }
                     }
                 }
@@ -560,18 +618,76 @@ public sealed unsafe class IvfPqIndex : IDisposable
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void PrecomputeLut(ReadOnlySpan<float> query, Span<float> lut)
     {
-        for (int m = 0; m < SubVectorCount; m++)
-        {
-            ReadOnlySpan<float> qSub = query.Slice(m * SubVectorDim, SubVectorDim);
-            int codebookOffset = m * 256 * SubVectorDim;
+        int subDim = SubVectorDim;
+        int mCount = SubVectorCount;
 
-            for (int c = 0; c < 256; c++)
+        fixed (float* pQuery = query)
+        fixed (float* pCodebooks = _pqCodebooks)
+        fixed (float* pLut = lut)
+        {
+            if (subDim == 8 && Avx2.IsSupported)
             {
-                ReadOnlySpan<float> centroid = _pqCodebooks.AsSpan(codebookOffset + c * SubVectorDim, SubVectorDim);
-                lut[m * 256 + c] = DistanceKernels.L2DistanceSquared(qSub, centroid);
+                for (int m = 0; m < mCount; m++)
+                {
+                    var qv = Vector256.Load(pQuery + m * 8);
+                    float* cb = pCodebooks + (nint)m * (256 * 8);
+                    float* lutRow = pLut + (nint)m * 256;
+
+                    for (int c = 0; c < 256; c += 4)
+                    {
+                        float* pC = cb + c * 8;
+                        var diff0 = Avx.Subtract(qv, Vector256.Load(pC));
+                        var diff1 = Avx.Subtract(qv, Vector256.Load(pC + 8));
+                        var diff2 = Avx.Subtract(qv, Vector256.Load(pC + 16));
+                        var diff3 = Avx.Subtract(qv, Vector256.Load(pC + 24));
+
+                        lutRow[c] = Vector256.Sum(Avx.Multiply(diff0, diff0));
+                        lutRow[c + 1] = Vector256.Sum(Avx.Multiply(diff1, diff1));
+                        lutRow[c + 2] = Vector256.Sum(Avx.Multiply(diff2, diff2));
+                        lutRow[c + 3] = Vector256.Sum(Avx.Multiply(diff3, diff3));
+                    }
+                }
+                return;
+            }
+
+            if (subDim == 4 && Vector128.IsHardwareAccelerated)
+            {
+                for (int m = 0; m < mCount; m++)
+                {
+                    var qv = Vector128.Load(pQuery + m * 4);
+                    float* cb = pCodebooks + (nint)m * (256 * 4);
+                    float* lutRow = pLut + (nint)m * 256;
+
+                    for (int c = 0; c < 256; c += 4)
+                    {
+                        float* pC = cb + c * 4;
+                        var diff0 = Vector128.Subtract(qv, Vector128.Load(pC));
+                        var diff1 = Vector128.Subtract(qv, Vector128.Load(pC + 4));
+                        var diff2 = Vector128.Subtract(qv, Vector128.Load(pC + 8));
+                        var diff3 = Vector128.Subtract(qv, Vector128.Load(pC + 12));
+
+                        lutRow[c] = Vector128.Sum(Vector128.Multiply(diff0, diff0));
+                        lutRow[c + 1] = Vector128.Sum(Vector128.Multiply(diff1, diff1));
+                        lutRow[c + 2] = Vector128.Sum(Vector128.Multiply(diff2, diff2));
+                        lutRow[c + 3] = Vector128.Sum(Vector128.Multiply(diff3, diff3));
+                    }
+                }
+                return;
+            }
+
+            for (int m = 0; m < mCount; m++)
+            {
+                ReadOnlySpan<float> qSub = query.Slice(m * subDim, subDim);
+                int codebookOffset = m * 256 * subDim;
+
+                for (int c = 0; c < 256; c++)
+                {
+                    ReadOnlySpan<float> centroid = _pqCodebooks.AsSpan(codebookOffset + c * subDim, subDim);
+                    pLut[m * 256 + c] = DistanceKernels.L2DistanceSquared(qSub, centroid);
+                }
             }
         }
     }
@@ -593,13 +709,70 @@ public sealed unsafe class IvfPqIndex : IDisposable
         return bestK;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private int FindNearestSubCentroid(ReadOnlySpan<float> subVector, int codebookOffset)
     {
         int bestC = 0;
         float bestDist = float.MaxValue;
+        int subDim = SubVectorDim;
+
+        fixed (float* pSub = subVector)
+        fixed (float* pCodebooks = _pqCodebooks)
+        {
+            if (subDim == 8 && Avx2.IsSupported)
+            {
+                var qv = Vector256.Load(pSub);
+                float* cb = pCodebooks + codebookOffset;
+                for (int c = 0; c < 256; c += 4)
+                {
+                    float* pC = cb + c * 8;
+                    var diff0 = Avx.Subtract(qv, Vector256.Load(pC));
+                    var diff1 = Avx.Subtract(qv, Vector256.Load(pC + 8));
+                    var diff2 = Avx.Subtract(qv, Vector256.Load(pC + 16));
+                    var diff3 = Avx.Subtract(qv, Vector256.Load(pC + 24));
+
+                    float d0 = Vector256.Sum(Avx.Multiply(diff0, diff0));
+                    float d1 = Vector256.Sum(Avx.Multiply(diff1, diff1));
+                    float d2 = Vector256.Sum(Avx.Multiply(diff2, diff2));
+                    float d3 = Vector256.Sum(Avx.Multiply(diff3, diff3));
+
+                    if (d0 < bestDist) { bestDist = d0; bestC = c; }
+                    if (d1 < bestDist) { bestDist = d1; bestC = c + 1; }
+                    if (d2 < bestDist) { bestDist = d2; bestC = c + 2; }
+                    if (d3 < bestDist) { bestDist = d3; bestC = c + 3; }
+                }
+                return bestC;
+            }
+
+            if (subDim == 4 && Vector128.IsHardwareAccelerated)
+            {
+                var qv = Vector128.Load(pSub);
+                float* cb = pCodebooks + codebookOffset;
+                for (int c = 0; c < 256; c += 4)
+                {
+                    float* pC = cb + c * 4;
+                    var diff0 = Vector128.Subtract(qv, Vector128.Load(pC));
+                    var diff1 = Vector128.Subtract(qv, Vector128.Load(pC + 4));
+                    var diff2 = Vector128.Subtract(qv, Vector128.Load(pC + 8));
+                    var diff3 = Vector128.Subtract(qv, Vector128.Load(pC + 12));
+
+                    float d0 = Vector128.Sum(Vector128.Multiply(diff0, diff0));
+                    float d1 = Vector128.Sum(Vector128.Multiply(diff1, diff1));
+                    float d2 = Vector128.Sum(Vector128.Multiply(diff2, diff2));
+                    float d3 = Vector128.Sum(Vector128.Multiply(diff3, diff3));
+
+                    if (d0 < bestDist) { bestDist = d0; bestC = c; }
+                    if (d1 < bestDist) { bestDist = d1; bestC = c + 1; }
+                    if (d2 < bestDist) { bestDist = d2; bestC = c + 2; }
+                    if (d3 < bestDist) { bestDist = d3; bestC = c + 3; }
+                }
+                return bestC;
+            }
+        }
+
         for (int c = 0; c < 256; c++)
         {
-            ReadOnlySpan<float> centroid = _pqCodebooks.AsSpan(codebookOffset + c * SubVectorDim, SubVectorDim);
+            ReadOnlySpan<float> centroid = _pqCodebooks.AsSpan(codebookOffset + c * subDim, subDim);
             float d = DistanceKernels.L2DistanceSquared(subVector, centroid);
             if (d < bestDist)
             {

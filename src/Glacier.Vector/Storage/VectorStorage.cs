@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -79,12 +80,29 @@ namespace Glacier.Vector.Storage
         private int _count;
         private long _version = 1;
         private readonly int _vectorsPerChunk;
+        private readonly int _chunkShift;
+        private readonly int _chunkMask;
         private float[]?[] _chunks;
         private int _currentChunkIndex;
         private int _currentChunkVectorCount;
         private readonly object _appendLock = new();
 
         public int ChunkCount => Volatile.Read(ref _currentChunkIndex) + 1;
+
+        internal bool TryGetSingleChunkArray(out float[]? chunk, out int count)
+        {
+            if (Volatile.Read(ref _currentChunkIndex) != 0)
+            {
+                chunk = null;
+                count = 0;
+                return false;
+            }
+
+            float[]?[] chunks = Volatile.Read(ref _chunks);
+            chunk = Volatile.Read(ref chunks[0]);
+            count = Volatile.Read(ref _currentChunkVectorCount);
+            return chunk != null;
+        }
 
         public ReadOnlySpan<float> GetChunkSpan(int chunkIndex)
         {
@@ -113,6 +131,8 @@ namespace Glacier.Vector.Storage
 
             Dimensions = dimensions;
             _vectorsPerChunk = vectorsPerChunk;
+            _chunkShift = BitOperations.IsPow2(vectorsPerChunk) ? BitOperations.TrailingZeroCount(vectorsPerChunk) : -1;
+            _chunkMask = vectorsPerChunk - 1;
             _chunks = new float[1024][];
             _chunks[0] = new float[checked((int)((long)vectorsPerChunk * dimensions))];
             _currentChunkIndex = 0;
@@ -126,8 +146,20 @@ namespace Glacier.Vector.Storage
             if ((uint)index >= (uint)Volatile.Read(ref _count))
                 throw new ArgumentOutOfRangeException(nameof(index));
 
-            int chunkIdx = index / _vectorsPerChunk;
-            int offsetInChunk = checked((int)((long)(index % _vectorsPerChunk) * Dimensions));
+            int chunkIdx;
+            int inChunkIdx;
+            if (_chunkShift >= 0)
+            {
+                chunkIdx = index >> _chunkShift;
+                inChunkIdx = index & _chunkMask;
+            }
+            else
+            {
+                chunkIdx = index / _vectorsPerChunk;
+                inChunkIdx = index % _vectorsPerChunk;
+            }
+
+            int offsetInChunk = checked((int)((long)inChunkIdx * Dimensions));
             float[]?[] chunks = Volatile.Read(ref _chunks);
             float[]? chunk = Volatile.Read(ref chunks[chunkIdx]);
             if (chunk == null)
@@ -454,6 +486,33 @@ namespace Glacier.Vector.Storage
 
         public int ChunkCount => 1;
 
+        internal void ExecuteReadLockedChunk<TState>(ref TState state, delegate*<float*, int, ref TState, void> action)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            try
+            {
+                _rwLock.EnterReadLock();
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new ObjectDisposedException(nameof(MmfVectorStorage), "Storage is unmapped or disposed.");
+            }
+
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                byte* basePtr = (byte*)Volatile.Read(ref _basePointer);
+                if (basePtr == null)
+                    throw new ObjectDisposedException(nameof(MmfVectorStorage), "Storage is unmapped or disposed.");
+
+                action((float*)(basePtr + _dataOffset), _count, ref state);
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
+            }
+        }
+
         public ReadOnlySpan<float> GetChunkSpan(int chunkIndex)
         {
             if (chunkIndex != 0) throw new ArgumentOutOfRangeException(nameof(chunkIndex));
@@ -670,6 +729,8 @@ namespace Glacier.Vector.Storage
         private readonly long[] _pageTags;
         private readonly long[] _pageAccess;
         private long _accessCounter = 0;
+        private long _lastPageIndex = -1;
+        private int _lastPageSlot = -1;
 
         public PagedVectorStorage(string filePath, int dimensions, int maxMemoryBytes = 256 * 1024)
         {
@@ -706,6 +767,13 @@ namespace Glacier.Vector.Storage
 
         private ReadOnlySpan<byte> GetPage(long pageIndex)
         {
+            int lastSlot = _lastPageSlot;
+            if (lastSlot >= 0 && _lastPageIndex == pageIndex && _pageTags[lastSlot] == pageIndex)
+            {
+                _pageAccess[lastSlot] = ++_accessCounter;
+                return _pages[lastSlot];
+            }
+
             int cacheSlot = -1;
             int lruSlot = 0;
             long minAccess = long.MaxValue;
@@ -744,6 +812,8 @@ namespace Glacier.Vector.Storage
             }
 
             _pageAccess[cacheSlot] = ++_accessCounter;
+            _lastPageIndex = pageIndex;
+            _lastPageSlot = cacheSlot;
             return _pages[cacheSlot];
         }
 
@@ -797,6 +867,11 @@ namespace Glacier.Vector.Storage
                 RandomAccess.Write(_fileStream.SafeFileHandle, byteSpan, fileOffset);
 
                 long pageIndex = fileOffset / _pageSize;
+                if (_lastPageIndex == pageIndex)
+                {
+                    _lastPageIndex = -1;
+                    _lastPageSlot = -1;
+                }
                 for (int i = 0; i < _pageTags.Length; i++)
                 {
                     if (_pageTags[i] == pageIndex)

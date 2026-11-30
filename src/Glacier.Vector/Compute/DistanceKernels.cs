@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -83,6 +84,8 @@ public static class DistanceKernels
                 dotProduct += Vector256.Sum(Vector256.Add(sum1, sum2));
             }
 
+            if (i == length) return dotProduct;
+
             // Remainder 16-float chunk for AVX-512
             if (Avx512F.IsSupported && i <= length - 16)
             {
@@ -141,13 +144,158 @@ public static class DistanceKernels
     /// returning <c>1.0f</c> safely when either vector has zero L2 norm.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static float CosineDistanceUnnormalized(ReadOnlySpan<float> target, ReadOnlySpan<float> databaseVector)
+    public static unsafe float CosineDistanceUnnormalized(ReadOnlySpan<float> target, ReadOnlySpan<float> databaseVector)
     {
         if (target.Length != databaseVector.Length)
             throw new ArgumentException($"Vector dimension mismatch: {target.Length} vs {databaseVector.Length}.");
 
-        float normTargetSq = DotProduct(target, target);
-        float normDbSq = DotProduct(databaseVector, databaseVector);
+        int length = target.Length;
+        if (length == 0)
+            return 1.0f;
+
+        float dot = 0f;
+        float normTargetSq = 0f;
+        float normDbSq = 0f;
+
+        fixed (float* pTarget = target)
+        fixed (float* pDb = databaseVector)
+        {
+            int i = 0;
+
+            if (Avx512F.IsSupported && length >= 32)
+            {
+                var dot0 = Vector512<float>.Zero;
+                var dot1 = Vector512<float>.Zero;
+                var na0 = Vector512<float>.Zero;
+                var na1 = Vector512<float>.Zero;
+                var nb0 = Vector512<float>.Zero;
+                var nb1 = Vector512<float>.Zero;
+
+                for (; i <= length - 32; i += 32)
+                {
+                    var a0 = Vector512.Load(pTarget + i);
+                    var b0 = Vector512.Load(pDb + i);
+                    var a1 = Vector512.Load(pTarget + i + 16);
+                    var b1 = Vector512.Load(pDb + i + 16);
+
+                    dot0 = Avx512F.FusedMultiplyAdd(a0, b0, dot0);
+                    na0 = Avx512F.FusedMultiplyAdd(a0, a0, na0);
+                    nb0 = Avx512F.FusedMultiplyAdd(b0, b0, nb0);
+
+                    dot1 = Avx512F.FusedMultiplyAdd(a1, b1, dot1);
+                    na1 = Avx512F.FusedMultiplyAdd(a1, a1, na1);
+                    nb1 = Avx512F.FusedMultiplyAdd(b1, b1, nb1);
+                }
+
+                dot += Vector512.Sum(Vector512.Add(dot0, dot1));
+                normTargetSq += Vector512.Sum(Vector512.Add(na0, na1));
+                normDbSq += Vector512.Sum(Vector512.Add(nb0, nb1));
+            }
+            else if (Avx2.IsSupported && length >= 16)
+            {
+                var dot0 = Vector256<float>.Zero;
+                var dot1 = Vector256<float>.Zero;
+                var na0 = Vector256<float>.Zero;
+                var na1 = Vector256<float>.Zero;
+                var nb0 = Vector256<float>.Zero;
+                var nb1 = Vector256<float>.Zero;
+
+                if (Fma.IsSupported)
+                {
+                    for (; i <= length - 16; i += 16)
+                    {
+                        var a0 = Vector256.Load(pTarget + i);
+                        var b0 = Vector256.Load(pDb + i);
+                        var a1 = Vector256.Load(pTarget + i + 8);
+                        var b1 = Vector256.Load(pDb + i + 8);
+
+                        dot0 = Fma.MultiplyAdd(a0, b0, dot0);
+                        na0 = Fma.MultiplyAdd(a0, a0, na0);
+                        nb0 = Fma.MultiplyAdd(b0, b0, nb0);
+
+                        dot1 = Fma.MultiplyAdd(a1, b1, dot1);
+                        na1 = Fma.MultiplyAdd(a1, a1, na1);
+                        nb1 = Fma.MultiplyAdd(b1, b1, nb1);
+                    }
+                }
+                else
+                {
+                    for (; i <= length - 16; i += 16)
+                    {
+                        var a0 = Vector256.Load(pTarget + i);
+                        var b0 = Vector256.Load(pDb + i);
+                        var a1 = Vector256.Load(pTarget + i + 8);
+                        var b1 = Vector256.Load(pDb + i + 8);
+
+                        dot0 = Avx.Add(dot0, Avx.Multiply(a0, b0));
+                        na0 = Avx.Add(na0, Avx.Multiply(a0, a0));
+                        nb0 = Avx.Add(nb0, Avx.Multiply(b0, b0));
+
+                        dot1 = Avx.Add(dot1, Avx.Multiply(a1, b1));
+                        na1 = Avx.Add(na1, Avx.Multiply(a1, a1));
+                        nb1 = Avx.Add(nb1, Avx.Multiply(b1, b1));
+                    }
+                }
+
+                dot += Vector256.Sum(Vector256.Add(dot0, dot1));
+                normTargetSq += Vector256.Sum(Vector256.Add(na0, na1));
+                normDbSq += Vector256.Sum(Vector256.Add(nb0, nb1));
+            }
+
+            if (Avx512F.IsSupported && i <= length - 16)
+            {
+                var dotAcc = Vector512<float>.Zero;
+                var naAcc = Vector512<float>.Zero;
+                var nbAcc = Vector512<float>.Zero;
+                for (; i <= length - 16; i += 16)
+                {
+                    var a = Vector512.Load(pTarget + i);
+                    var b = Vector512.Load(pDb + i);
+                    dotAcc = Avx512F.FusedMultiplyAdd(a, b, dotAcc);
+                    naAcc = Avx512F.FusedMultiplyAdd(a, a, naAcc);
+                    nbAcc = Avx512F.FusedMultiplyAdd(b, b, nbAcc);
+                }
+                dot += Vector512.Sum(dotAcc);
+                normTargetSq += Vector512.Sum(naAcc);
+                normDbSq += Vector512.Sum(nbAcc);
+            }
+            else if (Avx2.IsSupported && i <= length - 8)
+            {
+                var dotAcc = Vector256<float>.Zero;
+                var naAcc = Vector256<float>.Zero;
+                var nbAcc = Vector256<float>.Zero;
+                for (; i <= length - 8; i += 8)
+                {
+                    var a = Vector256.Load(pTarget + i);
+                    var b = Vector256.Load(pDb + i);
+                    if (Fma.IsSupported)
+                    {
+                        dotAcc = Fma.MultiplyAdd(a, b, dotAcc);
+                        naAcc = Fma.MultiplyAdd(a, a, naAcc);
+                        nbAcc = Fma.MultiplyAdd(b, b, nbAcc);
+                    }
+                    else
+                    {
+                        dotAcc = Avx.Add(dotAcc, Avx.Multiply(a, b));
+                        naAcc = Avx.Add(naAcc, Avx.Multiply(a, a));
+                        nbAcc = Avx.Add(nbAcc, Avx.Multiply(b, b));
+                    }
+                }
+                dot += Vector256.Sum(dotAcc);
+                normTargetSq += Vector256.Sum(naAcc);
+                normDbSq += Vector256.Sum(nbAcc);
+            }
+
+            for (; i < length; i++)
+            {
+                float a = pTarget[i];
+                float b = pDb[i];
+                dot += a * b;
+                normTargetSq += a * a;
+                normDbSq += b * b;
+            }
+        }
+
         if (normTargetSq <= 0f || normDbSq <= 0f)
             return 1.0f;
 
@@ -155,7 +303,7 @@ public static class DistanceKernels
         if (denom <= 0f)
             return 1.0f;
 
-        float sim = Math.Clamp(DotProduct(target, databaseVector) / denom, -1.0f, 1.0f);
+        float sim = Math.Clamp(dot / denom, -1.0f, 1.0f);
         return 1.0f - sim;
     }
 
@@ -245,6 +393,8 @@ public static class DistanceKernels
                 var sum2 = Vector256.Add(acc2, acc3);
                 distance += Vector256.Sum(Vector256.Add(sum1, sum2));
             }
+
+            if (i == length) return distance;
 
             // Remainder 16-float chunk for AVX-512
             if (Avx512F.IsSupported && i <= length - 16)
@@ -520,26 +670,30 @@ public static class DistanceKernels
         int length = Math.Min(a.Length, b.Length);
         if (length == 0) return 0;
 
-        int total = 0;
+        ref ulong rA = ref MemoryMarshal.GetReference(a);
+        ref ulong rB = ref MemoryMarshal.GetReference(b);
+
+        int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
         int i = 0;
 
         int limit = length - 4;
         for (; i <= limit; i += 4)
         {
-            ulong x0 = a[i] ^ b[i];
-            ulong x1 = a[i + 1] ^ b[i + 1];
-            ulong x2 = a[i + 2] ^ b[i + 2];
-            ulong x3 = a[i + 3] ^ b[i + 3];
+            ulong x0 = Unsafe.Add(ref rA, i) ^ Unsafe.Add(ref rB, i);
+            ulong x1 = Unsafe.Add(ref rA, i + 1) ^ Unsafe.Add(ref rB, i + 1);
+            ulong x2 = Unsafe.Add(ref rA, i + 2) ^ Unsafe.Add(ref rB, i + 2);
+            ulong x3 = Unsafe.Add(ref rA, i + 3) ^ Unsafe.Add(ref rB, i + 3);
 
-            total += System.Numerics.BitOperations.PopCount(x0)
-                   + System.Numerics.BitOperations.PopCount(x1)
-                   + System.Numerics.BitOperations.PopCount(x2)
-                   + System.Numerics.BitOperations.PopCount(x3);
+            t0 += System.Numerics.BitOperations.PopCount(x0);
+            t1 += System.Numerics.BitOperations.PopCount(x1);
+            t2 += System.Numerics.BitOperations.PopCount(x2);
+            t3 += System.Numerics.BitOperations.PopCount(x3);
         }
 
+        int total = t0 + t1 + t2 + t3;
         for (; i < length; i++)
         {
-            total += System.Numerics.BitOperations.PopCount(a[i] ^ b[i]);
+            total += System.Numerics.BitOperations.PopCount(Unsafe.Add(ref rA, i) ^ Unsafe.Add(ref rB, i));
         }
 
         return total;
@@ -555,26 +709,30 @@ public static class DistanceKernels
         int length = Math.Min(a.Length, b.Length);
         if (length == 0) return 0;
 
-        int total = 0;
+        ref uint rA = ref MemoryMarshal.GetReference(a);
+        ref uint rB = ref MemoryMarshal.GetReference(b);
+
+        int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
         int i = 0;
 
         int limit = length - 4;
         for (; i <= limit; i += 4)
         {
-            uint x0 = a[i] ^ b[i];
-            uint x1 = a[i + 1] ^ b[i + 1];
-            uint x2 = a[i + 2] ^ b[i + 2];
-            uint x3 = a[i + 3] ^ b[i + 3];
+            uint x0 = Unsafe.Add(ref rA, i) ^ Unsafe.Add(ref rB, i);
+            uint x1 = Unsafe.Add(ref rA, i + 1) ^ Unsafe.Add(ref rB, i + 1);
+            uint x2 = Unsafe.Add(ref rA, i + 2) ^ Unsafe.Add(ref rB, i + 2);
+            uint x3 = Unsafe.Add(ref rA, i + 3) ^ Unsafe.Add(ref rB, i + 3);
 
-            total += System.Numerics.BitOperations.PopCount(x0)
-                   + System.Numerics.BitOperations.PopCount(x1)
-                   + System.Numerics.BitOperations.PopCount(x2)
-                   + System.Numerics.BitOperations.PopCount(x3);
+            t0 += System.Numerics.BitOperations.PopCount(x0);
+            t1 += System.Numerics.BitOperations.PopCount(x1);
+            t2 += System.Numerics.BitOperations.PopCount(x2);
+            t3 += System.Numerics.BitOperations.PopCount(x3);
         }
 
+        int total = t0 + t1 + t2 + t3;
         for (; i < length; i++)
         {
-            total += System.Numerics.BitOperations.PopCount(a[i] ^ b[i]);
+            total += System.Numerics.BitOperations.PopCount(Unsafe.Add(ref rA, i) ^ Unsafe.Add(ref rB, i));
         }
 
         return total;
@@ -605,14 +763,43 @@ public static class DistanceKernels
 
             if (Avx512BW.IsSupported && length >= 32)
             {
-                var acc = Vector512<int>.Zero;
-                for (; i <= length - 32; i += 32)
+                if (length >= 128)
                 {
-                    var va = Avx512BW.ConvertToVector512Int16(Vector256.Load(pA + i));
-                    var vb = Avx512BW.ConvertToVector512Int16(Vector256.Load(pB + i));
-                    acc = Avx512F.Add(acc, Avx512BW.MultiplyAddAdjacent(va, vb));
+                    var acc0 = Vector512<int>.Zero;
+                    var acc1 = Vector512<int>.Zero;
+                    var acc2 = Vector512<int>.Zero;
+                    var acc3 = Vector512<int>.Zero;
+                    for (; i <= length - 128; i += 128)
+                    {
+                        var va0 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pA + i));
+                        var vb0 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pB + i));
+                        var va1 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pA + i + 32));
+                        var vb1 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pB + i + 32));
+                        var va2 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pA + i + 64));
+                        var vb2 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pB + i + 64));
+                        var va3 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pA + i + 96));
+                        var vb3 = Avx512BW.ConvertToVector512Int16(Vector256.Load(pB + i + 96));
+                        acc0 = Avx512F.Add(acc0, Avx512BW.MultiplyAddAdjacent(va0, vb0));
+                        acc1 = Avx512F.Add(acc1, Avx512BW.MultiplyAddAdjacent(va1, vb1));
+                        acc2 = Avx512F.Add(acc2, Avx512BW.MultiplyAddAdjacent(va2, vb2));
+                        acc3 = Avx512F.Add(acc3, Avx512BW.MultiplyAddAdjacent(va3, vb3));
+                    }
+                    sum += Vector512.Sum(Avx512F.Add(Avx512F.Add(acc0, acc1), Avx512F.Add(acc2, acc3)));
                 }
-                sum += Vector512.Sum(acc);
+
+                if (i <= length - 32)
+                {
+                    var acc = Vector512<int>.Zero;
+                    for (; i <= length - 32; i += 32)
+                    {
+                        var va = Avx512BW.ConvertToVector512Int16(Vector256.Load(pA + i));
+                        var vb = Avx512BW.ConvertToVector512Int16(Vector256.Load(pB + i));
+                        acc = Avx512F.Add(acc, Avx512BW.MultiplyAddAdjacent(va, vb));
+                    }
+                    sum += Vector512.Sum(acc);
+                }
+
+                if (i == length) return sum;
             }
             else if (Avx2.IsSupported && length >= 32)
             {
@@ -804,13 +991,38 @@ public static class DistanceKernels
             int i = 0;
             if (Avx512F.IsSupported && length >= 16)
             {
-                var acc = Vector512<float>.Zero;
-                for (; i <= length - 16; i += 16)
+                if (length >= 64)
                 {
-                    var vf = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(Vector128.Load(pI + i)));
-                    acc = Avx512F.FusedMultiplyAdd(Vector512.Load(pQ + i), vf, acc);
+                    var acc0 = Vector512<float>.Zero;
+                    var acc1 = Vector512<float>.Zero;
+                    var acc2 = Vector512<float>.Zero;
+                    var acc3 = Vector512<float>.Zero;
+                    for (; i <= length - 64; i += 64)
+                    {
+                        var vf0 = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(Vector128.Load(pI + i)));
+                        var vf1 = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(Vector128.Load(pI + i + 16)));
+                        var vf2 = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(Vector128.Load(pI + i + 32)));
+                        var vf3 = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(Vector128.Load(pI + i + 48)));
+                        acc0 = Avx512F.FusedMultiplyAdd(Vector512.Load(pQ + i), vf0, acc0);
+                        acc1 = Avx512F.FusedMultiplyAdd(Vector512.Load(pQ + i + 16), vf1, acc1);
+                        acc2 = Avx512F.FusedMultiplyAdd(Vector512.Load(pQ + i + 32), vf2, acc2);
+                        acc3 = Avx512F.FusedMultiplyAdd(Vector512.Load(pQ + i + 48), vf3, acc3);
+                    }
+                    dot += Vector512.Sum(Vector512.Add(Vector512.Add(acc0, acc1), Vector512.Add(acc2, acc3)));
                 }
-                dot += Vector512.Sum(acc);
+
+                if (i <= length - 16)
+                {
+                    var acc = Vector512<float>.Zero;
+                    for (; i <= length - 16; i += 16)
+                    {
+                        var vf = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(Vector128.Load(pI + i)));
+                        acc = Avx512F.FusedMultiplyAdd(Vector512.Load(pQ + i), vf, acc);
+                    }
+                    dot += Vector512.Sum(acc);
+                }
+
+                if (i == length) return dot * scale;
             }
             else if (Avx2.IsSupported && length >= 16)
             {
@@ -1038,7 +1250,24 @@ public static class DistanceKernels
         fixed (byte* p = packed)
         {
             int i = 0;
-            if (Avx2.IsSupported && fullBytes >= 32)
+            if (Avx512BW.IsSupported && fullBytes >= 64)
+            {
+                var mask0F = Vector512.Create((byte)0x0F);
+                var zero = Vector512<byte>.Zero;
+                var acc = Vector512<ulong>.Zero;
+
+                for (; i <= fullBytes - 64; i += 64)
+                {
+                    var v = Vector512.Load(p + i);
+                    var lo = Vector512.BitwiseAnd(v, mask0F);
+                    var hi = Vector512.BitwiseAnd(Avx512BW.ShiftRightLogical(v.AsUInt16(), 4).AsByte(), mask0F);
+                    var byteSums = Avx512BW.Add(lo, hi);
+                    acc = Avx512F.Add(acc, Avx512BW.SumAbsoluteDifferences(byteSums, zero).AsUInt64());
+                }
+                sum += (int)Vector512.Sum(acc);
+            }
+
+            if (Avx2.IsSupported && i <= fullBytes - 32)
             {
                 var mask0F = Vector256.Create((byte)0x0F);
                 var zero = Vector256<byte>.Zero;

@@ -4,6 +4,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using Glacier.Vector.Compute;
 using Glacier.Vector.Storage;
@@ -13,9 +14,10 @@ using Glacier.Vector.Storage;
 /// Employs contiguous flat adjacency arrays, generation-tagged visited tracking,
 /// and AVX-512 / AVX2 hardware intrinsic distance kernels.
 /// </summary>
-public sealed class HnswVectorIndex : IDisposable
+public sealed unsafe class HnswVectorIndex : IDisposable
 {
     private readonly IVectorStorage _storage;
+    private readonly InMemoryVectorStorage? _inMemoryStorage;
     private readonly bool _isZeroCopyStorage;
     private readonly int _m;
     private readonly int _m0;
@@ -54,6 +56,7 @@ public sealed class HnswVectorIndex : IDisposable
         int initialCapacity = 65536)
     {
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
+        _inMemoryStorage = storage as InMemoryVectorStorage;
         ArgumentOutOfRangeException.ThrowIfLessThan(m, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(efConstruction, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(initialCapacity, 1);
@@ -216,41 +219,57 @@ public sealed class HnswVectorIndex : IDisposable
             scratch.EnsureVectorBuffers(Dimensions);
         }
 
-        int currObj = _enterNodeId;
-        float currDist = ComputeDistance(vector, ReadVectorInto(currObj, scratch.VecBufA));
-
-        // Phase 1: Greedy search from top down to nodeLayer + 1
-        for (int l = _maxLayer; l > nodeLayer; l--)
+        float[]? singleChunk = null;
+        if (_inMemoryStorage != null)
         {
-            bool changed = true;
-            while (changed)
+            _inMemoryStorage.TryGetSingleChunkArray(out singleChunk, out _);
+        }
+
+        fixed (float* pFlat = singleChunk)
+        {
+            int dims = Dimensions;
+            int currObj = _enterNodeId;
+            ReadOnlySpan<float> currVec = pFlat != null
+                ? new ReadOnlySpan<float>(pFlat + (nint)currObj * dims, dims)
+                : ReadVectorInto(currObj, scratch.VecBufA);
+            float currDist = ComputeDistance(vector, currVec);
+
+            // Phase 1: Greedy search from top down to nodeLayer + 1
+            for (int l = _maxLayer; l > nodeLayer; l--)
             {
-                changed = false;
-                var neighbors = GetNeighbors(currObj, l);
-                for (int n = 0; n < neighbors.Length; n++)
+                bool changed = true;
+                while (changed)
                 {
-                    int neighbor = neighbors[n];
-                    if (neighbor == -1) break;
-                    float d = ComputeDistance(vector, ReadVectorInto(neighbor, scratch.VecBufA));
-                    if (d < currDist)
+                    changed = false;
+                    var neighbors = GetNeighbors(currObj, l);
+                    for (int n = 0; n < neighbors.Length; n++)
                     {
-                        currDist = d;
-                        currObj = neighbor;
-                        changed = true;
+                        int neighbor = neighbors[n];
+                        if (neighbor == -1) break;
+                        ReadOnlySpan<float> nVec = pFlat != null
+                            ? new ReadOnlySpan<float>(pFlat + (nint)neighbor * dims, dims)
+                            : ReadVectorInto(neighbor, scratch.VecBufA);
+                        float d = ComputeDistance(vector, nVec);
+                        if (d < currDist)
+                        {
+                            currDist = d;
+                            currObj = neighbor;
+                            changed = true;
+                        }
                     }
                 }
             }
-        }
 
-        // Phase 2: From min(maxLayer, nodeLayer) down to layer 0: search efConstruction and connect
-        for (int l = Math.Min(_maxLayer, nodeLayer); l >= 0; l--)
-        {
-            SearchLayer(vector, currObj, _efConstruction, l, scratch);
-            int bestCandidate = scratch.Results.FindMin().Id;
-            SelectAndLinkNeighbors(id, ref scratch.Results, l, scratch);
-            if (bestCandidate != -1)
+            // Phase 2: From min(maxLayer, nodeLayer) down to layer 0: search efConstruction and connect
+            for (int l = Math.Min(_maxLayer, nodeLayer); l >= 0; l--)
             {
-                currObj = bestCandidate;
+                SearchLayer(vector, currObj, _efConstruction, l, scratch, pFlat);
+                int bestCandidate = scratch.Results.FindMin().Id;
+                SelectAndLinkNeighbors(id, ref scratch.Results, l, scratch);
+                if (bestCandidate != -1)
+                {
+                    currObj = bestCandidate;
+                }
             }
         }
 
@@ -277,16 +296,39 @@ public sealed class HnswVectorIndex : IDisposable
         EnterReadLockSafe();
         try
         {
-            if (_enterNodeId == -1) return 0;
+            return SearchLocked(query, destination, efSearch);
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
 
-            var scratch = GetScratch();
-            if (!_isZeroCopyStorage)
-            {
-                scratch.EnsureVectorBuffers(Dimensions);
-            }
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int SearchLocked(ReadOnlySpan<float> query, Span<SearchResult> destination, int efSearch)
+    {
+        if (_enterNodeId == -1) return 0;
 
+        var scratch = GetScratch();
+        if (!_isZeroCopyStorage)
+        {
+            scratch.EnsureVectorBuffers(Dimensions);
+        }
+
+        float[]? singleChunk = null;
+        if (_inMemoryStorage != null)
+        {
+            _inMemoryStorage.TryGetSingleChunkArray(out singleChunk, out _);
+        }
+
+        int dims = Dimensions;
+        fixed (float* pFlat = singleChunk)
+        {
             int currObj = _enterNodeId;
-            float currDist = ComputeDistance(query, ReadVectorInto(currObj, scratch.VecBufA));
+            ReadOnlySpan<float> currVec = pFlat != null
+                ? new ReadOnlySpan<float>(pFlat + (nint)currObj * dims, dims)
+                : ReadVectorInto(currObj, scratch.VecBufA);
+            float currDist = ComputeDistance(query, currVec);
 
             // Greedy routing in upper layers
             for (int l = _maxLayer; l > 0; l--)
@@ -300,7 +342,10 @@ public sealed class HnswVectorIndex : IDisposable
                     {
                         int neighbor = neighbors[n];
                         if (neighbor == -1) break;
-                        float d = ComputeDistance(query, ReadVectorInto(neighbor, scratch.VecBufA));
+                        ReadOnlySpan<float> nVec = pFlat != null
+                            ? new ReadOnlySpan<float>(pFlat + (nint)neighbor * dims, dims)
+                            : ReadVectorInto(neighbor, scratch.VecBufA);
+                        float d = ComputeDistance(query, nVec);
                         if (d < currDist)
                         {
                             currDist = d;
@@ -314,7 +359,7 @@ public sealed class HnswVectorIndex : IDisposable
             // Beam search at layer 0
             int topK = destination.Length;
             int ef = Math.Max(efSearch, topK);
-            SearchLayer(query, currObj, ef, 0, scratch);
+            SearchLayer(query, currObj, ef, 0, scratch, pFlat);
 
             ref var w = ref scratch.Results;
             int resultCount = Math.Min(topK, w.Count);
@@ -332,16 +377,15 @@ public sealed class HnswVectorIndex : IDisposable
             for (int i = resultCount - 1; i >= 0; i--)
             {
                 w.TryDequeue(out int id, out _);
-                float score = DistanceKernels.DotProduct(query, ReadVectorInto(id, scratch.VecBufA));
+                ReadOnlySpan<float> vec = pFlat != null
+                    ? new ReadOnlySpan<float>(pFlat + (nint)id * dims, dims)
+                    : ReadVectorInto(id, scratch.VecBufA);
+                float score = DistanceKernels.DotProduct(query, vec);
                 string meta = (id < metaCount) ? _metadata[id] : string.Empty;
                 destination[i] = new SearchResult(id, score, meta);
             }
 
             return resultCount;
-        }
-        finally
-        {
-            _rwLock.ExitReadLock();
         }
     }
 
@@ -367,7 +411,7 @@ public sealed class HnswVectorIndex : IDisposable
             if (count <= 0) return Array.Empty<SearchResult>();
 
             var results = new SearchResult[count];
-            int written = Search(query, results.AsSpan(), efSearch);
+            int written = SearchLocked(query, results.AsSpan(), efSearch);
             if (written < count)
             {
                 Array.Resize(ref results, written);
@@ -380,12 +424,14 @@ public sealed class HnswVectorIndex : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void SearchLayer(
         ReadOnlySpan<float> query,
         int enterNode,
         int ef,
         int layer,
-        HnswSearchScratch scratch)
+        HnswSearchScratch scratch,
+        float* pFlat)
     {
         scratch.EnsureCapacity(_storage.Count, ef);
 
@@ -402,38 +448,62 @@ public sealed class HnswVectorIndex : IDisposable
         candidates.Clear();
         results.Clear();
 
-        float dEnter = ComputeDistance(query, ReadVectorInto(enterNode, scratch.VecBufA));
-        candidates.Enqueue(enterNode, dEnter);
-        results.Enqueue(enterNode, dEnter);
-        scratch.VisitedTags[enterNode] = tag;
+        int dims = Dimensions;
+        int[]? layer0 = layer == 0 ? _layer0Edges : null;
+        int m0 = _m0;
 
-        while (candidates.Count > 0)
+        fixed (uint* pVisited = scratch.VisitedTags)
         {
-            candidates.TryDequeue(out int c, out float dC);
-            results.Peek(out _, out float worstDist);
+            ReadOnlySpan<float> enterVec = pFlat != null
+                ? new ReadOnlySpan<float>(pFlat + (nint)enterNode * dims, dims)
+                : ReadVectorInto(enterNode, scratch.VecBufA);
+            float dEnter = ComputeDistance(query, enterVec);
+            candidates.Enqueue(enterNode, dEnter);
+            results.Enqueue(enterNode, dEnter);
+            pVisited[enterNode] = tag;
 
-            if (results.Count >= ef && dC > worstDist) break;
+            float worstDist = dEnter;
 
-            var neighbors = GetNeighbors(c, layer);
-            for (int n = 0; n < neighbors.Length; n++)
+            while (candidates.Count > 0)
             {
-                int e = neighbors[n];
-                if (e == -1) break;
+                candidates.TryDequeue(out int c, out float dC);
+                if (results.Count >= ef && dC > worstDist) break;
 
-                if (scratch.VisitedTags[e] != tag)
+                ReadOnlySpan<int> neighbors = layer0 != null
+                    ? new ReadOnlySpan<int>(layer0, c * m0, m0)
+                    : GetNeighbors(c, layer);
+
+                for (int n = 0; n < neighbors.Length; n++)
                 {
-                    scratch.VisitedTags[e] = tag;
-                    float dE = ComputeDistance(query, ReadVectorInto(e, scratch.VecBufA));
+                    int e = neighbors[n];
+                    if (e == -1) break;
 
-                    results.Peek(out _, out worstDist);
-
-                    if (dE < worstDist || results.Count < ef)
+                    if (pVisited[e] != tag)
                     {
-                        candidates.Enqueue(e, dE);
-                        results.Enqueue(e, dE);
-                        if (results.Count > ef)
+                        pVisited[e] = tag;
+                        if (pFlat != null && Sse.IsSupported && n + 1 < neighbors.Length)
                         {
-                            results.TryDequeue(out _, out _);
+                            int next = neighbors[n + 1];
+                            if (next >= 0 && pVisited[next] != tag)
+                            {
+                                Sse.Prefetch0(pFlat + (nint)next * dims);
+                            }
+                        }
+
+                        ReadOnlySpan<float> vecE = pFlat != null
+                            ? new ReadOnlySpan<float>(pFlat + (nint)e * dims, dims)
+                            : ReadVectorInto(e, scratch.VecBufA);
+                        float dE = ComputeDistance(query, vecE);
+
+                        if (dE < worstDist || results.Count < ef)
+                        {
+                            candidates.Enqueue(e, dE);
+                            results.Enqueue(e, dE);
+                            if (results.Count > ef)
+                            {
+                                results.TryDequeue(out _, out _);
+                            }
+                            results.Peek(out _, out worstDist);
                         }
                     }
                 }

@@ -267,6 +267,7 @@ public static class Program
             {
                 GpuVectorAccelerator.ScanChunkGpu(qFp32, dbFp32, scores, vecCount, dim, isL2Distance: false, GpuTarget.Nvidia, storageId: 999, chunkIndex: 0, storageVersion: 1);
                 GpuVectorAccelerator.ScanChunkInt8Gpu(qI8, 0.01f, dbI8, 0.01f, scores, vecCount, dim, GpuTarget.Nvidia);
+                GpuVectorAccelerator.ScanChunkInt8Gpu(qI8, 0.01f, dbI8, 0.01f, scores, vecCount, dim, GpuTarget.Nvidia, storageId: 998, chunkIndex: 0, storageVersion: 1);
             }
 
             const int trials = 20;
@@ -291,14 +292,20 @@ public static class Program
                     GpuVectorAccelerator.ScanChunkGpu(qFp32, dbFp32, scores, vecCount, dim, isL2Distance: false, GpuTarget.Nvidia, storageId: 999, chunkIndex: 0, storageVersion: 1);
                 swGpuFp32.Stop();
 
+                var swGpuI8Cached = Stopwatch.StartNew();
+                for (int t = 0; t < trials; t++)
+                    GpuVectorAccelerator.ScanChunkInt8Gpu(qI8, 0.01f, dbI8, 0.01f, scores, vecCount, dim, GpuTarget.Nvidia, storageId: 998, chunkIndex: 0, storageVersion: 1);
+                swGpuI8Cached.Stop();
+
                 var swGpuI8 = Stopwatch.StartNew();
                 for (int t = 0; t < trials; t++)
                     GpuVectorAccelerator.ScanChunkInt8Gpu(qI8, 0.01f, dbI8, 0.01f, scores, vecCount, dim, GpuTarget.Nvidia);
                 swGpuI8.Stop();
 
                 double gpuFp32Ms = swGpuFp32.Elapsed.TotalMilliseconds / trials;
+                double gpuI8CachedMs = swGpuI8Cached.Elapsed.TotalMilliseconds / trials;
                 double gpuI8Ms = swGpuI8.Elapsed.TotalMilliseconds / trials;
-                Console.WriteLine($"    Dim {dim,4} NVIDIA GPU: SplitK-FP32(cached)={gpuFp32Ms:F2} ms ({vecCount / gpuFp32Ms / 1000.0:F1} M vec/s) | INT8-dp4a(incl. H2D)={gpuI8Ms:F2} ms ({vecCount / gpuI8Ms / 1000.0:F1} M vec/s)");
+                Console.WriteLine($"    Dim {dim,4} NVIDIA GPU: SplitK-FP32(cached)={gpuFp32Ms:F2} ms ({vecCount / gpuFp32Ms / 1000.0:F1} M vec/s) | INT8-dp4a(cached)={gpuI8CachedMs:F2} ms ({vecCount / gpuI8CachedMs / 1000.0:F1} M vec/s) | INT8-dp4a(incl. H2D)={gpuI8Ms:F2} ms ({vecCount / gpuI8Ms / 1000.0:F1} M vec/s)");
             }
         }
     }

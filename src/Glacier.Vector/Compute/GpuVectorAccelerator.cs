@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -37,6 +38,7 @@ public static unsafe class GpuVectorAccelerator
     private static IntPtr s_fnDotScanInt8Dp4a;
     private static IntPtr s_fnBatchDotScan;
     private static IntPtr s_fnL2Scan;
+    private static IntPtr s_fnL2ScanSplitK;
 
     private static readonly List<CudaExecutionSlot> s_allSlots = new();
     private static readonly Stack<CudaExecutionSlot> s_freeSlots = new();
@@ -183,7 +185,8 @@ public static unsafe class GpuVectorAccelerator
                     CuDriver.ModuleGetFunction(out s_fnDotScanSplitK, s_cuModule, "vector_dot_scan_splitk_fp32") != 0 ||
                     CuDriver.ModuleGetFunction(out s_fnDotScanInt8Dp4a, s_cuModule, "vector_dot_scan_int8_dp4a") != 0 ||
                     CuDriver.ModuleGetFunction(out s_fnBatchDotScan, s_cuModule, "vector_batch_dot_scan_fp32") != 0 ||
-                    CuDriver.ModuleGetFunction(out s_fnL2Scan, s_cuModule, "vector_l2_scan_fp32") != 0)
+                    CuDriver.ModuleGetFunction(out s_fnL2Scan, s_cuModule, "vector_l2_scan_fp32") != 0 ||
+                    CuDriver.ModuleGetFunction(out s_fnL2ScanSplitK, s_cuModule, "vector_l2_scan_splitk_fp32") != 0)
                 {
                     RollbackPartialInit();
                     Volatile.Write(ref s_nvidiaAvailable, false);
@@ -221,6 +224,7 @@ public static unsafe class GpuVectorAccelerator
         s_fnDotScanInt8Dp4a = IntPtr.Zero;
         s_fnBatchDotScan = IntPtr.Zero;
         s_fnL2Scan = IntPtr.Zero;
+        s_fnL2ScanSplitK = IntPtr.Zero;
 
         if (s_cuModule != IntPtr.Zero)
         {
@@ -815,8 +819,11 @@ public static unsafe class GpuVectorAccelerator
                     kernelParams[3] = &vecCount;
                     kernelParams[4] = &dims;
 
-                    bool useSplitK = !isL2Distance && dimensions >= 128 && s_fnDotScanSplitK != IntPtr.Zero;
-                    IntPtr fn = isL2Distance ? s_fnL2Scan : (useSplitK ? s_fnDotScanSplitK : s_fnDotScan);
+                    bool useSplitK = dimensions >= 128 &&
+                        (isL2Distance ? s_fnL2ScanSplitK != IntPtr.Zero : s_fnDotScanSplitK != IntPtr.Zero);
+                    IntPtr fn = isL2Distance
+                        ? (useSplitK ? s_fnL2ScanSplitK : s_fnL2Scan)
+                        : (useSplitK ? s_fnDotScanSplitK : s_fnDotScan);
                     uint blockSize = 256;
                     uint gridSize = useSplitK
                         ? (uint)((vectorCount + 7) / 8)
@@ -1028,11 +1035,30 @@ public static unsafe class GpuVectorAccelerator
             float combined = queryScale * dbScale;
 
             int parallelism = VectorConcurrency.GetEffectiveParallelism();
-            Parallel.For(0, vectorCount, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, i =>
+            int numChunks = Math.Min(parallelism, Math.Max(1, (vectorCount + 255) / 256));
+            int chunkSize = (vectorCount + numChunks - 1) / numChunks;
+
+            if (numChunks <= 1)
             {
                 var qSpan = new ReadOnlySpan<sbyte>(qPtr, dimensions);
-                var vSpan = new ReadOnlySpan<sbyte>(dbPtr + (long)i * dimensions, dimensions);
-                sPtr[i] = DistanceKernels.DotInt8(qSpan, vSpan) * combined;
+                for (int i = 0; i < vectorCount; i++)
+                {
+                    var vSpan = new ReadOnlySpan<sbyte>(dbPtr + (long)i * dimensions, dimensions);
+                    sPtr[i] = DistanceKernels.DotInt8(qSpan, vSpan) * combined;
+                }
+                return;
+            }
+
+            Parallel.For(0, numChunks, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, c =>
+            {
+                int start = c * chunkSize;
+                int end = Math.Min(start + chunkSize, vectorCount);
+                var qSpan = new ReadOnlySpan<sbyte>(qPtr, dimensions);
+                for (int i = start; i < end; i++)
+                {
+                    var vSpan = new ReadOnlySpan<sbyte>(dbPtr + (long)i * dimensions, dimensions);
+                    sPtr[i] = DistanceKernels.DotInt8(qSpan, vSpan) * combined;
+                }
             });
         }
     }
@@ -1209,73 +1235,137 @@ public static unsafe class GpuVectorAccelerator
             float* pQueries = pQ;
 
             int parallelism = VectorConcurrency.GetEffectiveParallelism();
-            Parallel.For(0, vectorCount, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, i =>
+            int numChunks = Math.Min(parallelism, Math.Max(1, (vectorCount + 255) / 256));
+            int chunkSize = (vectorCount + numChunks - 1) / numChunks;
+
+            if (numChunks <= 1)
             {
-                float* vRow = pD + (long)i * dimensions;
-                long sOffset = (long)i * batchSize;
-                for (int b = 0; b < batchSize; b++)
+                ComputeBatchChunk(pD, pQueries, pS, 0, vectorCount, dimensions, batchSize);
+                return;
+            }
+
+            Parallel.For(0, numChunks, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, c =>
+            {
+                int start = c * chunkSize;
+                int end = Math.Min(start + chunkSize, vectorCount);
+                if (start < end)
                 {
-                    float* qRow = pQueries + (long)b * dimensions;
-                    pS[sOffset + b] = DotProductSimd(vRow, qRow, dimensions);
+                    ComputeBatchChunk(pD, pQueries, pS, start, end, dimensions, batchSize);
                 }
             });
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static float DotProductSimd(float* a, float* b, int length)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ComputeBatchChunk(float* pD, float* pQueries, float* pS, int start, int end, int dimensions, int batchSize)
     {
-        float sum = 0f;
+        for (int i = start; i < end; i++)
+        {
+            float* vRow = pD + (long)i * dimensions;
+            long sOffset = (long)i * batchSize;
+            int b = 0;
+
+            for (; b <= batchSize - 4; b += 4)
+            {
+                DotProduct4(
+                    vRow,
+                    pQueries + (long)b * dimensions,
+                    pQueries + (long)(b + 1) * dimensions,
+                    pQueries + (long)(b + 2) * dimensions,
+                    pQueries + (long)(b + 3) * dimensions,
+                    dimensions,
+                    out pS[sOffset + b],
+                    out pS[sOffset + b + 1],
+                    out pS[sOffset + b + 2],
+                    out pS[sOffset + b + 3]);
+            }
+
+            for (; b < batchSize; b++)
+            {
+                float* qRow = pQueries + (long)b * dimensions;
+                pS[sOffset + b] = DistanceKernels.DotProduct(new ReadOnlySpan<float>(vRow, dimensions), new ReadOnlySpan<float>(qRow, dimensions));
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DotProduct4(
+        float* v,
+        float* q0,
+        float* q1,
+        float* q2,
+        float* q3,
+        int length,
+        out float r0,
+        out float r1,
+        out float r2,
+        out float r3)
+    {
+        float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
         int i = 0;
 
-        if (Vector512.IsHardwareAccelerated && length >= Vector512<float>.Count)
+        if (Avx512F.IsSupported && length >= 16)
         {
-            var acc512 = Vector512<float>.Zero;
-            int step = Vector512<float>.Count;
-            int limit = length - step;
-            while (i <= limit)
+            var a0 = Vector512<float>.Zero;
+            var a1 = Vector512<float>.Zero;
+            var a2 = Vector512<float>.Zero;
+            var a3 = Vector512<float>.Zero;
+            for (; i <= length - 16; i += 16)
             {
-                var va = Vector512.Load(a + i);
-                var vb = Vector512.Load(b + i);
-                acc512 = Vector512.FusedMultiplyAdd(va, vb, acc512);
-                i += step;
+                var vv = Vector512.Load(v + i);
+                a0 = Avx512F.FusedMultiplyAdd(vv, Vector512.Load(q0 + i), a0);
+                a1 = Avx512F.FusedMultiplyAdd(vv, Vector512.Load(q1 + i), a1);
+                a2 = Avx512F.FusedMultiplyAdd(vv, Vector512.Load(q2 + i), a2);
+                a3 = Avx512F.FusedMultiplyAdd(vv, Vector512.Load(q3 + i), a3);
             }
-            sum += Vector512.Sum(acc512);
+            s0 += Vector512.Sum(a0);
+            s1 += Vector512.Sum(a1);
+            s2 += Vector512.Sum(a2);
+            s3 += Vector512.Sum(a3);
         }
-        else if (Vector256.IsHardwareAccelerated && length >= Vector256<float>.Count)
+        else if (Avx2.IsSupported && length >= 8)
         {
-            var acc256 = Vector256<float>.Zero;
-            int step = Vector256<float>.Count;
-            int limit = length - step;
-            while (i <= limit)
+            var a0 = Vector256<float>.Zero;
+            var a1 = Vector256<float>.Zero;
+            var a2 = Vector256<float>.Zero;
+            var a3 = Vector256<float>.Zero;
+            for (; i <= length - 8; i += 8)
             {
-                var va = Vector256.Load(a + i);
-                var vb = Vector256.Load(b + i);
-                acc256 = Vector256.FusedMultiplyAdd(va, vb, acc256);
-                i += step;
+                var vv = Vector256.Load(v + i);
+                if (Fma.IsSupported)
+                {
+                    a0 = Fma.MultiplyAdd(vv, Vector256.Load(q0 + i), a0);
+                    a1 = Fma.MultiplyAdd(vv, Vector256.Load(q1 + i), a1);
+                    a2 = Fma.MultiplyAdd(vv, Vector256.Load(q2 + i), a2);
+                    a3 = Fma.MultiplyAdd(vv, Vector256.Load(q3 + i), a3);
+                }
+                else
+                {
+                    a0 = Avx.Add(a0, Avx.Multiply(vv, Vector256.Load(q0 + i)));
+                    a1 = Avx.Add(a1, Avx.Multiply(vv, Vector256.Load(q1 + i)));
+                    a2 = Avx.Add(a2, Avx.Multiply(vv, Vector256.Load(q2 + i)));
+                    a3 = Avx.Add(a3, Avx.Multiply(vv, Vector256.Load(q3 + i)));
+                }
             }
-            sum += Vector256.Sum(acc256);
-        }
-        else if (Vector128.IsHardwareAccelerated && length >= Vector128<float>.Count)
-        {
-            var acc128 = Vector128<float>.Zero;
-            int step = Vector128<float>.Count;
-            int limit = length - step;
-            while (i <= limit)
-            {
-                var va = Vector128.Load(a + i);
-                var vb = Vector128.Load(b + i);
-                acc128 = Vector128.FusedMultiplyAdd(va, vb, acc128);
-                i += step;
-            }
-            sum += Vector128.Sum(acc128);
+            s0 += Vector256.Sum(a0);
+            s1 += Vector256.Sum(a1);
+            s2 += Vector256.Sum(a2);
+            s3 += Vector256.Sum(a3);
         }
 
         for (; i < length; i++)
         {
-            sum += a[i] * b[i];
+            float vv = v[i];
+            s0 += vv * q0[i];
+            s1 += vv * q1[i];
+            s2 += vv * q2[i];
+            s3 += vv * q3[i];
         }
-        return sum;
+
+        r0 = s0;
+        r1 = s1;
+        r2 = s2;
+        r3 = s3;
     }
 
     #endregion

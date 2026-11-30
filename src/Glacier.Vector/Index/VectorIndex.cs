@@ -40,6 +40,8 @@ namespace Glacier.Vector.Index
     public class VectorIndex : IDisposable
     {
         private readonly IVectorStorage _storage;
+        private readonly InMemoryVectorStorage? _inMemoryStorage;
+        private readonly MmfVectorStorage? _mmfStorage;
         private readonly bool _isZeroCopyStorage;
         private readonly BinaryVectorStorage _binaryStorage;
         private readonly bool _leaveStorageOpen;
@@ -59,6 +61,8 @@ namespace Glacier.Vector.Index
         public VectorIndex(IVectorStorage storage, bool leaveStorageOpen)
         {
             _storage = storage ?? throw new ArgumentNullException(nameof(storage));
+            _inMemoryStorage = storage as InMemoryVectorStorage;
+            _mmfStorage = storage as MmfVectorStorage;
             _isZeroCopyStorage = storage is InMemoryVectorStorage;
             _leaveStorageOpen = leaveStorageOpen;
             _binaryStorage = new BinaryVectorStorage(storage.Dimensions, Math.Max(16, storage.Count));
@@ -417,7 +421,7 @@ namespace Glacier.Vector.Index
             int parallelism = VectorConcurrency.GetEffectiveParallelism(maxDegreeOfParallelism);
             long totalOps = (long)totalCount * Dimensions;
 
-            if (parallelism <= 1 || totalOps < 32_768)
+            if (parallelism <= 1 || totalOps < 524_288 || totalCount < 4_096)
             {
                 return SearchChunk(query, 0, totalCount, topK);
             }
@@ -478,59 +482,155 @@ namespace Glacier.Vector.Index
             return finalResults;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private SearchResult[] SearchChunk(ReadOnlySpan<float> querySpan, int start, int end, int topK)
+        private struct MmfScanState
         {
-            var localQueue = new PriorityQueue<int, float>(topK + 1);
+            public unsafe float* QueryPtr;
+            public int Dims;
+            public int Start;
+            public int End;
+            public int TopK;
+            public ValueMinHeap Queue;
+            public float MinScore;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static unsafe void ScanMmfRange(float* pBase, int totalCount, ref MmfScanState s)
+        {
+            var querySpan = new ReadOnlySpan<float>(s.QueryPtr, s.Dims);
+            int limit = Math.Min(s.End, totalCount);
+            int dims = s.Dims;
+            int topK = s.TopK;
+
+            for (int i = s.Start; i < limit; i++)
+            {
+                float score = DistanceKernels.DotProduct(querySpan, new ReadOnlySpan<float>(pBase + (nint)i * dims, dims));
+                if (s.Queue.Count < topK)
+                {
+                    s.Queue.Enqueue(i, score);
+                    if (s.Queue.Count == topK)
+                    {
+                        s.Queue.Peek(out _, out s.MinScore);
+                    }
+                }
+                else if (score > s.MinScore)
+                {
+                    s.Queue.TryDequeue(out _, out _);
+                    s.Queue.Enqueue(i, score);
+                    s.Queue.Peek(out _, out s.MinScore);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private unsafe SearchResult[] SearchChunk(ReadOnlySpan<float> querySpan, int start, int end, int topK)
+        {
+            var heapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(topK + 1);
+            var localQueue = new ValueMinHeap(heapBuf);
             float localMinScore = float.MinValue;
-            float[]? scratch = _isZeroCopyStorage ? null : ArrayPool<float>.Shared.Rent(Dimensions);
+            float[]? scratch = null;
 
             try
             {
-                Span<float> scratchSpan = scratch != null ? scratch.AsSpan(0, Dimensions) : default;
-                for (int i = start; i < end; i++)
+                int dims = Dimensions;
+                if (_inMemoryStorage != null &&
+                    _inMemoryStorage.TryGetSingleChunkArray(out float[]? chunkArr, out int chunkCount) &&
+                    chunkArr != null &&
+                    end <= chunkCount)
                 {
-                    ReadOnlySpan<float> dbVector;
-                    if (_isZeroCopyStorage)
+                    fixed (float* pQuery = querySpan)
+                    fixed (float* pChunk = chunkArr)
                     {
-                        dbVector = _storage.GetVector(i);
-                    }
-                    else
-                    {
-                        _storage.ReadVector(i, scratchSpan);
-                        dbVector = scratchSpan;
-                    }
-
-                    float score = DistanceKernels.DotProduct(querySpan, dbVector);
-
-                    if (score > localMinScore || localQueue.Count < topK)
-                    {
-                        localQueue.Enqueue(i, score);
-
-                        if (localQueue.Count > topK)
+                        var qSpan = new ReadOnlySpan<float>(pQuery, dims);
+                        for (int i = start; i < end; i++)
                         {
-                            localQueue.Dequeue();
-                            localQueue.TryPeek(out _, out localMinScore);
+                            float score = DistanceKernels.DotProduct(qSpan, new ReadOnlySpan<float>(pChunk + (nint)i * dims, dims));
+                            if (localQueue.Count < topK)
+                            {
+                                localQueue.Enqueue(i, score);
+                                if (localQueue.Count == topK)
+                                {
+                                    localQueue.Peek(out _, out localMinScore);
+                                }
+                            }
+                            else if (score > localMinScore)
+                            {
+                                localQueue.TryDequeue(out _, out _);
+                                localQueue.Enqueue(i, score);
+                                localQueue.Peek(out _, out localMinScore);
+                            }
                         }
                     }
                 }
+                else if (_mmfStorage != null)
+                {
+                    fixed (float* pQuery = querySpan)
+                    {
+                        var state = new MmfScanState
+                        {
+                            QueryPtr = pQuery,
+                            Dims = dims,
+                            Start = start,
+                            End = end,
+                            TopK = topK,
+                            Queue = localQueue,
+                            MinScore = float.MinValue
+                        };
+                        _mmfStorage.ExecuteReadLockedChunk(ref state, &ScanMmfRange);
+                        localQueue = state.Queue;
+                    }
+                }
+                else
+                {
+                    scratch = _isZeroCopyStorage ? null : ArrayPool<float>.Shared.Rent(dims);
+                    Span<float> scratchSpan = scratch != null ? scratch.AsSpan(0, dims) : default;
+                    for (int i = start; i < end; i++)
+                    {
+                        ReadOnlySpan<float> dbVector;
+                        if (_isZeroCopyStorage)
+                        {
+                            dbVector = _storage.GetVector(i);
+                        }
+                        else
+                        {
+                            _storage.ReadVector(i, scratchSpan);
+                            dbVector = scratchSpan;
+                        }
+
+                        float score = DistanceKernels.DotProduct(querySpan, dbVector);
+                        if (localQueue.Count < topK)
+                        {
+                            localQueue.Enqueue(i, score);
+                            if (localQueue.Count == topK)
+                            {
+                                localQueue.Peek(out _, out localMinScore);
+                            }
+                        }
+                        else if (score > localMinScore)
+                        {
+                            localQueue.TryDequeue(out _, out _);
+                            localQueue.Enqueue(i, score);
+                            localQueue.Peek(out _, out localMinScore);
+                        }
+                    }
+                }
+
+                var results = new SearchResult[localQueue.Count];
+                int idx = results.Length - 1;
+                int metaCount = _metadata.Count;
+
+                while (localQueue.TryDequeue(out int id, out float score))
+                {
+                    string meta = (id < metaCount) ? _metadata[id] : string.Empty;
+                    results[idx--] = new SearchResult(id, score, meta);
+                }
+
+                return results;
             }
             finally
             {
+                ArrayPool<(int Id, float Dist)>.Shared.Return(heapBuf);
                 if (scratch != null) ArrayPool<float>.Shared.Return(scratch);
             }
-
-            var results = new SearchResult[localQueue.Count];
-            int idx = results.Length - 1;
-            int metaCount = _metadata.Count;
-
-            while (localQueue.TryDequeue(out int id, out float score))
-            {
-                string meta = (id < metaCount) ? _metadata[id] : string.Empty;
-                results[idx--] = new SearchResult(id, score, meta);
-            }
-
-            return results;
         }
 
         /// <summary>
@@ -565,76 +665,137 @@ namespace Glacier.Vector.Index
                 const int StackAllocUlongLimit = 256;
                 ulong[]? rentedQBin = words > StackAllocUlongLimit ? ArrayPool<ulong>.Shared.Rent(words) : null;
                 float[]? scratchVec = _isZeroCopyStorage ? null : ArrayPool<float>.Shared.Rent(Dimensions);
+                var candHeapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(numCandidates + 1);
+                var exactHeapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(Math.Min(k, numCandidates) + 1);
+                int[] candidateIds = ArrayPool<int>.Shared.Rent(numCandidates);
                 try
                 {
                     Span<ulong> qBin = rentedQBin != null ? rentedQBin.AsSpan(0, words) : stackalloc ulong[words];
                     DistanceKernels.PackBinaryVector(query, qBin);
 
-                    var candidateQueue = new PriorityQueue<int, int>(numCandidates);
+                    var candidateQueue = new ValueMaxHeap(candHeapBuf);
+                    float currentMaxDist = float.MaxValue;
+                    ulong[] binData = _binaryStorage.GetBackingArrayUnsafe(out int binCount);
+                    int scanTotal = Math.Min(total, binCount);
 
-                    for (int i = 0; i < total; i++)
+                    unsafe
                     {
-                        ReadOnlySpan<ulong> docBin = _binaryStorage.GetPackedVector(i);
-                        int dist = DistanceKernels.HammingDistance(qBin, docBin);
-
-                        if (candidateQueue.Count < numCandidates)
+                        fixed (ulong* pBin = binData)
                         {
-                            candidateQueue.Enqueue(i, -dist);
-                        }
-                        else
-                        {
-                            if (candidateQueue.TryPeek(out _, out int maxDistNeg))
+                            for (int i = 0; i < scanTotal; i++)
                             {
-                                int currentMaxDist = -maxDistNeg;
-                                if (dist < currentMaxDist)
+                                int dist = DistanceKernels.HammingDistance(qBin, new ReadOnlySpan<ulong>(pBin + (nint)i * words, words));
+                                if (candidateQueue.Count < numCandidates)
                                 {
-                                    candidateQueue.Dequeue();
-                                    candidateQueue.Enqueue(i, -dist);
+                                    candidateQueue.Enqueue(i, dist);
+                                    if (candidateQueue.Count == numCandidates)
+                                    {
+                                        candidateQueue.Peek(out _, out currentMaxDist);
+                                    }
+                                }
+                                else if (dist < currentMaxDist)
+                                {
+                                    candidateQueue.TryDequeue(out _, out _);
+                                    candidateQueue.Enqueue(i, dist);
+                                    candidateQueue.Peek(out _, out currentMaxDist);
                                 }
                             }
                         }
                     }
 
                     int cCount = candidateQueue.Count;
-                    int[] candidateIds = new int[cCount];
                     for (int i = 0; i < cCount; i++)
                     {
-                        candidateIds[i] = candidateQueue.Dequeue();
+                        candidateQueue.TryDequeue(out int docId, out _);
+                        candidateIds[i] = docId;
                     }
 
-                    // Tier 2: Exact FP32 Cosine Similarity Re-Ranking
-                    var exactResults = new List<SearchResult>(cCount);
-                    Span<float> vecBuf = scratchVec != null ? scratchVec.AsSpan(0, Dimensions) : default;
-                    for (int i = 0; i < cCount; i++)
+                    // Tier 2: Exact FP32 Cosine Similarity Re-Ranking using a bounded min-heap of size k
+                    int resultCount = Math.Min(k, cCount);
+                    var exactQueue = new ValueMinHeap(exactHeapBuf);
+                    float minExactScore = float.MinValue;
+                    int dims = Dimensions;
+
+                    if (_inMemoryStorage != null &&
+                        _inMemoryStorage.TryGetSingleChunkArray(out float[]? chunkArr, out int chunkCount) &&
+                        chunkArr != null)
                     {
-                        int docId = candidateIds[i];
-                        ReadOnlySpan<float> docVec;
-                        if (_isZeroCopyStorage)
+                        unsafe
                         {
-                            docVec = _storage.GetVector(docId);
+                            fixed (float* pQuery = query)
+                            fixed (float* pChunk = chunkArr)
+                            {
+                                var qSpan = new ReadOnlySpan<float>(pQuery, dims);
+                                for (int i = 0; i < cCount; i++)
+                                {
+                                    int docId = candidateIds[i];
+                                    ReadOnlySpan<float> docVec = docId < chunkCount
+                                        ? new ReadOnlySpan<float>(pChunk + (nint)docId * dims, dims)
+                                        : _storage.GetVector(docId);
+                                    float exactScore = DistanceKernels.DotProduct(qSpan, docVec);
+                                    if (exactQueue.Count < resultCount)
+                                    {
+                                        exactQueue.Enqueue(docId, exactScore);
+                                        if (exactQueue.Count == resultCount)
+                                            exactQueue.Peek(out _, out minExactScore);
+                                    }
+                                    else if (exactScore > minExactScore)
+                                    {
+                                        exactQueue.TryDequeue(out _, out _);
+                                        exactQueue.Enqueue(docId, exactScore);
+                                        exactQueue.Peek(out _, out minExactScore);
+                                    }
+                                }
+                            }
                         }
-                        else
+                    }
+                    else
+                    {
+                        Span<float> vecBuf = scratchVec != null ? scratchVec.AsSpan(0, dims) : default;
+                        for (int i = 0; i < cCount; i++)
                         {
-                            _storage.ReadVector(docId, vecBuf);
-                            docVec = vecBuf;
+                            int docId = candidateIds[i];
+                            ReadOnlySpan<float> docVec;
+                            if (_isZeroCopyStorage)
+                            {
+                                docVec = _storage.GetVector(docId);
+                            }
+                            else
+                            {
+                                _storage.ReadVector(docId, vecBuf);
+                                docVec = vecBuf;
+                            }
+                            float exactScore = DistanceKernels.DotProduct(query, docVec);
+                            if (exactQueue.Count < resultCount)
+                            {
+                                exactQueue.Enqueue(docId, exactScore);
+                                if (exactQueue.Count == resultCount)
+                                    exactQueue.Peek(out _, out minExactScore);
+                            }
+                            else if (exactScore > minExactScore)
+                            {
+                                exactQueue.TryDequeue(out _, out _);
+                                exactQueue.Enqueue(docId, exactScore);
+                                exactQueue.Peek(out _, out minExactScore);
+                            }
                         }
-                        float exactScore = DistanceKernels.DotProduct(query, docVec);
-                        string meta = docId < _metadata.Count ? _metadata[docId] : string.Empty;
-                        exactResults.Add(new SearchResult(docId, exactScore, meta));
                     }
 
-                    exactResults.Sort(static (a, b) => b.Score.CompareTo(a.Score));
-
-                    int resultCount = Math.Min(k, exactResults.Count);
-                    var results = new SearchResult[resultCount];
-                    for (int i = 0; i < resultCount; i++)
+                    var results = new SearchResult[exactQueue.Count];
+                    int metaCount = _metadata.Count;
+                    for (int i = results.Length - 1; i >= 0; i--)
                     {
-                        results[i] = exactResults[i];
+                        exactQueue.TryDequeue(out int docId, out float exactScore);
+                        string meta = docId < metaCount ? _metadata[docId] : string.Empty;
+                        results[i] = new SearchResult(docId, exactScore, meta);
                     }
                     return results;
                 }
                 finally
                 {
+                    ArrayPool<(int Id, float Dist)>.Shared.Return(candHeapBuf);
+                    ArrayPool<(int Id, float Dist)>.Shared.Return(exactHeapBuf);
+                    ArrayPool<int>.Shared.Return(candidateIds);
                     if (rentedQBin != null) ArrayPool<ulong>.Shared.Return(rentedQBin);
                     if (scratchVec != null) ArrayPool<float>.Shared.Return(scratchVec);
                 }

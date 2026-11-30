@@ -73,6 +73,13 @@ public sealed class BinaryVectorStorage : IDisposable
         }
     }
 
+    internal ulong[] GetBackingArrayUnsafe(out int count)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        count = Volatile.Read(ref _count);
+        return Volatile.Read(ref _data);
+    }
+
     public ReadOnlySpan<ulong> GetPackedVector(int index)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
@@ -81,7 +88,7 @@ public sealed class BinaryVectorStorage : IDisposable
             throw new ArgumentOutOfRangeException(nameof(index));
 
         ulong[] data = Volatile.Read(ref _data);
-        int offset = checked((int)((long)index * _wordsPerVector));
+        int offset = (int)((long)index * _wordsPerVector);
         if (Volatile.Read(ref _disposed) || (long)offset + _wordsPerVector > data.Length)
             throw new ObjectDisposedException(nameof(BinaryVectorStorage));
 

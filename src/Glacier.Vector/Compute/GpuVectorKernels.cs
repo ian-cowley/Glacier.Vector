@@ -726,7 +726,7 @@ $L__BB2_16:
 
 	// .globl	vector_dot_scan_splitk_fp32
 	// Contiguous warp-cooperative Split-K FP32 dot-product scan (1 warp = 32 lanes per DB vector).
-	// Coalesces 128-byte cache lines across all 32 lanes and reduces via shfl.sync.bfly.b32.
+	// Uses float4 vectorized loads (512 B/warp/iter) when dims % 4 == 0 and pointer-increment scalar fallback otherwise.
 .visible .entry vector_dot_scan_splitk_fp32(
 	.param .u64 p_query,
 	.param .u64 p_database,
@@ -735,10 +735,10 @@ $L__BB2_16:
 	.param .u32 p_dims
 )
 {
-	.reg .pred 	%p<4>;
-	.reg .f32 	%f<8>;
+	.reg .pred 	%p<5>;
+	.reg .f32 	%f<16>;
 	.reg .b32 	%r<16>;
-	.reg .b64 	%rd<12>;
+	.reg .b64 	%rd<16>;
 
 	ld.param.u64 	%rd1, [p_query];
 	ld.param.u64 	%rd2, [p_database];
@@ -761,26 +761,63 @@ $L__BB2_16:
 	setp.ge.u32 	%p1, %r9, %r1;
 	@%p1 bra 	$L_SK_EXIT;
 
-	// dbRow = database + (int64)vecIdx * dims * 4
+	// dbRow = database + (uint64)vecIdx * dims * 4
 	mul.wide.u32 	%rd7, %r9, %r2;
 	shl.b64 	%rd8, %rd7, 2;
 	add.u64 	%rd9, %rd5, %rd8;
 
-	mov.f32 	%f1, 0f00000000;        // acc = 0.0f
-	mov.u32 	%r10, %r4;              // d = lane
+	mov.f32 	%f1, 0f00000000;
+	mul.wide.u32 	%rd13, %r2, 4;          // totalBytes = dims * 4
 
-	setp.ge.u32 	%p2, %r10, %r2;
+	and.b32 	%r10, %r2, 3;
+	setp.ne.u32 	%p2, %r10, 0;
+	@%p2 bra 	$L_SK_SCALAR_CHECK;
+
+	mul.wide.u32 	%rd10, %r4, 16;         // lane * 16 bytes
+	setp.ge.u64 	%p2, %rd10, %rd13;
 	@%p2 bra 	$L_SK_REDUCE;
 
-$L_SK_LOOP:
-	mul.wide.u32 	%rd10, %r10, 4;
 	add.u64 	%rd11, %rd4, %rd10;
+	add.u64 	%rd12, %rd9, %rd10;
+	add.u64 	%rd14, %rd4, %rd13;
+	mov.f32 	%f10, 0f00000000;
+	mov.f32 	%f11, 0f00000000;
+	mov.f32 	%f12, 0f00000000;
+	mov.f32 	%f13, 0f00000000;
+
+$L_SK_V4_LOOP:
+	ld.global.nc.v4.f32 	{%f2, %f3, %f4, %f5}, [%rd11];
+	ld.global.nc.v4.f32 	{%f6, %f7, %f8, %f9}, [%rd12];
+	fma.rn.f32 	%f10, %f2, %f6, %f10;
+	fma.rn.f32 	%f11, %f3, %f7, %f11;
+	fma.rn.f32 	%f12, %f4, %f8, %f12;
+	fma.rn.f32 	%f13, %f5, %f9, %f13;
+	add.u64 	%rd11, %rd11, 512;
+	add.u64 	%rd12, %rd12, 512;
+	setp.lt.u64 	%p3, %rd11, %rd14;
+	@%p3 bra 	$L_SK_V4_LOOP;
+
+	add.f32 	%f10, %f10, %f11;
+	add.f32 	%f12, %f12, %f13;
+	add.f32 	%f1, %f10, %f12;
+	bra 	$L_SK_REDUCE;
+
+$L_SK_SCALAR_CHECK:
+	mul.wide.u32 	%rd10, %r4, 4;          // lane * 4 bytes
+	setp.ge.u64 	%p2, %rd10, %rd13;
+	@%p2 bra 	$L_SK_REDUCE;
+
+	add.u64 	%rd11, %rd4, %rd10;
+	add.u64 	%rd12, %rd9, %rd10;
+	add.u64 	%rd14, %rd4, %rd13;
+
+$L_SK_LOOP:
 	ld.global.nc.f32 	%f2, [%rd11];
-	add.u64 	%rd11, %rd9, %rd10;
-	ld.global.nc.f32 	%f3, [%rd11];
+	ld.global.nc.f32 	%f3, [%rd12];
 	fma.rn.f32 	%f1, %f2, %f3, %f1;
-	add.u32 	%r10, %r10, 32;
-	setp.lt.u32 	%p3, %r10, %r2;
+	add.u64 	%rd11, %rd11, 128;
+	add.u64 	%rd12, %rd12, 128;
+	setp.lt.u64 	%p3, %rd11, %rd14;
 	@%p3 bra 	$L_SK_LOOP;
 
 $L_SK_REDUCE:
@@ -820,9 +857,145 @@ $L_SK_EXIT:
 	ret;
 }
 
+	// .globl	vector_l2_scan_splitk_fp32
+	// Contiguous warp-cooperative Split-K FP32 L2-squared distance scan (1 warp = 32 lanes per DB vector).
+.visible .entry vector_l2_scan_splitk_fp32(
+	.param .u64 p_query,
+	.param .u64 p_database,
+	.param .u64 p_scores,
+	.param .u32 p_vecCount,
+	.param .u32 p_dims
+)
+{
+	.reg .pred 	%p<5>;
+	.reg .f32 	%f<18>;
+	.reg .b32 	%r<16>;
+	.reg .b64 	%rd<16>;
+
+	ld.param.u64 	%rd1, [p_query];
+	ld.param.u64 	%rd2, [p_database];
+	ld.param.u64 	%rd3, [p_scores];
+	ld.param.u32 	%r1, [p_vecCount];
+	ld.param.u32 	%r2, [p_dims];
+
+	cvta.to.global.u64 	%rd4, %rd1;
+	cvta.to.global.u64 	%rd5, %rd2;
+	cvta.to.global.u64 	%rd6, %rd3;
+
+	mov.u32 	%r3, %tid.x;
+	and.b32 	%r4, %r3, 31;
+	shr.u32 	%r5, %r3, 5;
+	mov.u32 	%r6, %ntid.x;
+	shr.u32 	%r7, %r6, 5;
+	mov.u32 	%r8, %ctaid.x;
+	mad.lo.u32 	%r9, %r8, %r7, %r5;
+
+	setp.ge.u32 	%p1, %r9, %r1;
+	@%p1 bra 	$L_L2SK_EXIT;
+
+	mul.wide.u32 	%rd7, %r9, %r2;
+	shl.b64 	%rd8, %rd7, 2;
+	add.u64 	%rd9, %rd5, %rd8;
+
+	mov.f32 	%f1, 0f00000000;
+	mul.wide.u32 	%rd13, %r2, 4;
+
+	and.b32 	%r10, %r2, 3;
+	setp.ne.u32 	%p2, %r10, 0;
+	@%p2 bra 	$L_L2SK_SCALAR_CHECK;
+
+	mul.wide.u32 	%rd10, %r4, 16;
+	setp.ge.u64 	%p2, %rd10, %rd13;
+	@%p2 bra 	$L_L2SK_REDUCE;
+
+	add.u64 	%rd11, %rd4, %rd10;
+	add.u64 	%rd12, %rd9, %rd10;
+	add.u64 	%rd14, %rd4, %rd13;
+	mov.f32 	%f10, 0f00000000;
+	mov.f32 	%f11, 0f00000000;
+	mov.f32 	%f12, 0f00000000;
+	mov.f32 	%f13, 0f00000000;
+
+$L_L2SK_V4_LOOP:
+	ld.global.nc.v4.f32 	{%f2, %f3, %f4, %f5}, [%rd11];
+	ld.global.nc.v4.f32 	{%f6, %f7, %f8, %f9}, [%rd12];
+	sub.f32 	%f14, %f2, %f6;
+	sub.f32 	%f15, %f3, %f7;
+	sub.f32 	%f16, %f4, %f8;
+	sub.f32 	%f17, %f5, %f9;
+	fma.rn.f32 	%f10, %f14, %f14, %f10;
+	fma.rn.f32 	%f11, %f15, %f15, %f11;
+	fma.rn.f32 	%f12, %f16, %f16, %f12;
+	fma.rn.f32 	%f13, %f17, %f17, %f13;
+	add.u64 	%rd11, %rd11, 512;
+	add.u64 	%rd12, %rd12, 512;
+	setp.lt.u64 	%p3, %rd11, %rd14;
+	@%p3 bra 	$L_L2SK_V4_LOOP;
+
+	add.f32 	%f10, %f10, %f11;
+	add.f32 	%f12, %f12, %f13;
+	add.f32 	%f1, %f10, %f12;
+	bra 	$L_L2SK_REDUCE;
+
+$L_L2SK_SCALAR_CHECK:
+	mul.wide.u32 	%rd10, %r4, 4;
+	setp.ge.u64 	%p2, %rd10, %rd13;
+	@%p2 bra 	$L_L2SK_REDUCE;
+
+	add.u64 	%rd11, %rd4, %rd10;
+	add.u64 	%rd12, %rd9, %rd10;
+	add.u64 	%rd14, %rd4, %rd13;
+
+$L_L2SK_LOOP:
+	ld.global.nc.f32 	%f2, [%rd11];
+	ld.global.nc.f32 	%f3, [%rd12];
+	sub.f32 	%f14, %f2, %f3;
+	fma.rn.f32 	%f1, %f14, %f14, %f1;
+	add.u64 	%rd11, %rd11, 128;
+	add.u64 	%rd12, %rd12, 128;
+	setp.lt.u64 	%p3, %rd11, %rd14;
+	@%p3 bra 	$L_L2SK_LOOP;
+
+$L_L2SK_REDUCE:
+	mov.b32 	%r11, %f1;
+	shfl.sync.bfly.b32 	%r12, %r11, 16, 0x1f, 0xffffffff;
+	mov.b32 	%f4, %r12;
+	add.f32 	%f1, %f1, %f4;
+
+	mov.b32 	%r11, %f1;
+	shfl.sync.bfly.b32 	%r12, %r11, 8, 0x1f, 0xffffffff;
+	mov.b32 	%f4, %r12;
+	add.f32 	%f1, %f1, %f4;
+
+	mov.b32 	%r11, %f1;
+	shfl.sync.bfly.b32 	%r12, %r11, 4, 0x1f, 0xffffffff;
+	mov.b32 	%f4, %r12;
+	add.f32 	%f1, %f1, %f4;
+
+	mov.b32 	%r11, %f1;
+	shfl.sync.bfly.b32 	%r12, %r11, 2, 0x1f, 0xffffffff;
+	mov.b32 	%f4, %r12;
+	add.f32 	%f1, %f1, %f4;
+
+	mov.b32 	%r11, %f1;
+	shfl.sync.bfly.b32 	%r12, %r11, 1, 0x1f, 0xffffffff;
+	mov.b32 	%f4, %r12;
+	add.f32 	%f1, %f1, %f4;
+
+	setp.ne.u32 	%p2, %r4, 0;
+	@%p2 bra 	$L_L2SK_EXIT;
+
+	mul.wide.u32 	%rd10, %r9, 4;
+	add.u64 	%rd11, %rd6, %rd10;
+	st.global.f32 	[%rd11], %f1;
+
+$L_L2SK_EXIT:
+	ret;
+}
+
 	// .globl	vector_dot_scan_int8_dp4a
 	// Zero-I2F contiguous warp Split-K INT8 quantized dot-product scan using hardware dp4a.s32.s32.
-	// Processes 128 int8 elements per warp per loop iteration with a single I2F conversion on lane 0.
+	// Uses uint4 vectorized loads (512 B/warp/iter) when dimsDiv4 % 4 == 0 and 4-byte fallback otherwise.
 .visible .entry vector_dot_scan_int8_dp4a(
 	.param .u64 p_queryPacked,
 	.param .u64 p_dbPacked,
@@ -834,8 +1007,8 @@ $L_SK_EXIT:
 {
 	.reg .pred 	%p<4>;
 	.reg .f32 	%f<4>;
-	.reg .s32 	%r<16>;
-	.reg .b64 	%rd<12>;
+	.reg .s32 	%r<26>;
+	.reg .b64 	%rd<16>;
 
 	ld.param.u64 	%rd1, [p_queryPacked];
 	ld.param.u64 	%rd2, [p_dbPacked];
@@ -864,21 +1037,57 @@ $L_SK_EXIT:
 	shl.b64 	%rd8, %rd7, 2;
 	add.u64 	%rd9, %rd5, %rd8;
 
-	mov.s32 	%r11, 0;                // acc = 0 (int32, zero I2F in loop)
-	mov.u32 	%r10, %r4;              // w = lane
+	mov.s32 	%r11, 0;
+	mul.wide.u32 	%rd13, %r2, 4;          // totalBytes = dimsDiv4 * 4
 
-	setp.ge.u32 	%p2, %r10, %r2;
+	and.b32 	%r10, %r2, 3;
+	setp.ne.u32 	%p2, %r10, 0;
+	@%p2 bra 	$L_DP4A_SCALAR_CHECK;
+
+	mul.wide.u32 	%rd10, %r4, 16;         // lane * 16 bytes
+	setp.ge.u64 	%p2, %rd10, %rd13;
 	@%p2 bra 	$L_DP4A_REDUCE;
 
-$L_DP4A_LOOP:
-	mul.wide.u32 	%rd10, %r10, 4;
 	add.u64 	%rd11, %rd4, %rd10;
+	add.u64 	%rd12, %rd9, %rd10;
+	add.u64 	%rd14, %rd4, %rd13;
+	mov.s32 	%r12, 0;
+	mov.s32 	%r13, 0;
+	mov.s32 	%r14, 0;
+
+$L_DP4A_V4_LOOP:
+	ld.global.nc.v4.u32 	{%r15, %r16, %r17, %r18}, [%rd11];
+	ld.global.nc.v4.u32 	{%r19, %r20, %r21, %r22}, [%rd12];
+	dp4a.s32.s32 	%r11, %r15, %r19, %r11;
+	dp4a.s32.s32 	%r12, %r16, %r20, %r12;
+	dp4a.s32.s32 	%r13, %r17, %r21, %r13;
+	dp4a.s32.s32 	%r14, %r18, %r22, %r14;
+	add.u64 	%rd11, %rd11, 512;
+	add.u64 	%rd12, %rd12, 512;
+	setp.lt.u64 	%p3, %rd11, %rd14;
+	@%p3 bra 	$L_DP4A_V4_LOOP;
+
+	add.s32 	%r11, %r11, %r12;
+	add.s32 	%r13, %r13, %r14;
+	add.s32 	%r11, %r11, %r13;
+	bra 	$L_DP4A_REDUCE;
+
+$L_DP4A_SCALAR_CHECK:
+	mul.wide.u32 	%rd10, %r4, 4;
+	setp.ge.u64 	%p2, %rd10, %rd13;
+	@%p2 bra 	$L_DP4A_REDUCE;
+
+	add.u64 	%rd11, %rd4, %rd10;
+	add.u64 	%rd12, %rd9, %rd10;
+	add.u64 	%rd14, %rd4, %rd13;
+
+$L_DP4A_LOOP:
 	ld.global.nc.u32 	%r12, [%rd11];
-	add.u64 	%rd11, %rd9, %rd10;
-	ld.global.nc.u32 	%r13, [%rd11];
+	ld.global.nc.u32 	%r13, [%rd12];
 	dp4a.s32.s32 	%r11, %r12, %r13, %r11;
-	add.u32 	%r10, %r10, 32;
-	setp.lt.u32 	%p3, %r10, %r2;
+	add.u64 	%rd11, %rd11, 128;
+	add.u64 	%rd12, %rd12, 128;
+	setp.lt.u64 	%p3, %rd11, %rd14;
 	@%p3 bra 	$L_DP4A_LOOP;
 
 $L_DP4A_REDUCE:

@@ -77,7 +77,7 @@ GpuVectorAccelerator.BatchScanGpu(db, queries, scores, vectorCount: 50_000, dime
 
 - Runs on Windows, Linux, and macOS (.NET 10, Native AOT compatible).
 - Optional GPU scanning uses NVIDIA CUDA driver bindings (`nvcuda.dll` / `libcuda.so.1`) and falls back automatically to multi-core CPU SIMD when unavailable.
-- Caching FP32 database chunks in VRAM beats CPU FP32 scans, whereas one-shot uncached INT8 scans pay host-to-device PCIe copy overhead that makes multi-core CPU SIMD INT8 faster.
+- Caching database chunks in VRAM via `storageId` / `storageVersion` lets GPU `SplitK-FP32` and `dp4a` INT8 scans outrun multi-core CPU SIMD, whereas one-shot uncached INT8 scans pay host-to-device PCIe transfer cost on every call.
 
 ## Benchmarks
 
@@ -85,12 +85,12 @@ Measured in Release on **AMD Ryzen AI 9 HX 370 (12C/24T Zen 5, AVX-512) + NVIDIA
 
 | Workload | Scope | Measured Result | Notes |
 | :--- | :--- | ---: | :--- |
-| `DistanceKernels` (`Dim=1536`, FP32 / INT8 / UINT4) | Single pair | **63.7 ns** / **24.9 ns** / **4.9 ns** | 15.7 / 40.1 / **206.1 MOps/s** |
-| `HadamardProjection.RotateAndBinarize` | `Dim=1536` (`pad 2048`) | **0.97 us** | 1,028.8 kVec/s |
-| Chunk Scan (`Dim=128`, 100k vecs) | CPU FP32 / CPU INT8 / GPU SplitK (cached) | **1.02 ms** / **0.35 ms** / **0.39 ms** | GPU INT8 `dp4a` incl. H2D: **1.55 ms** |
-| Chunk Scan (`Dim=1536`, 100k vecs) | CPU FP32 / CPU INT8 / GPU SplitK (cached) | **7.92 ms** / **2.27 ms** / **2.96 ms** | GPU INT8 `dp4a` incl. H2D: **17.77 ms** |
-| `HnswVectorIndex.Search` (Alloc vs Zero-Alloc) | 10k queries (`2k x 128D`) | **35.5 us** (184 B/q) vs **23.8 us** (**0 B/q**) | **28,136** vs **42,015 QPS** |
-| `IvfPqIndex.Search` (`K=32`, `nprobe=8`) | `2k x 128D` | **23.8 us/q** | **42,069 QPS** |
+| `DistanceKernels` (`Dim=1536`, FP32 / INT8 / UINT4) | Single pair | **61.4 ns** / **15.9 ns** / **4.7 ns** | 16.3 / **62.9** / **213.2 MOps/s** |
+| `HadamardProjection.RotateAndBinarize` | `Dim=1536` (`pad 2048`) | **0.63 us** | **1,574.8 kVec/s** |
+| Chunk Scan (`Dim=128`, 100k vecs) | CPU INT8 / GPU SplitK-FP32 / GPU INT8 `dp4a` (cached) | **0.22 ms** / **0.37 ms** / **0.20 ms** | CPU FP32: **1.15 ms**; GPU INT8 incl. H2D: **1.47 ms** |
+| Chunk Scan (`Dim=1536`, 100k vecs) | CPU INT8 / GPU SplitK-FP32 / GPU INT8 `dp4a` (cached) | **2.38 ms** / **2.76 ms** / **0.81 ms** | CPU FP32: **8.38 ms**; GPU INT8 incl. H2D: **18.38 ms** |
+| `HnswVectorIndex.Search` (Alloc vs Zero-Alloc) | 10k queries (`2k x 128D`) | **15.9 us** (184 B/q) vs **14.1 us** (**0 B/q**) | **62,952** vs **70,899 QPS** |
+| `IvfPqIndex.Search` (`K=32`, `nprobe=8`) | `2k x 128D` | **10.5 us/q** | **95,258 QPS** |
 
 Reproduce locally:
 
