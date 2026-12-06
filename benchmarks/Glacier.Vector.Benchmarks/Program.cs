@@ -26,6 +26,7 @@ public static class Program
         RunQuantizedAndHadamardBenchmarks();
         RunHnswSearchBenchmarks();
         RunStorageAndIvfPqBenchmarks();
+        RunCsvSvdMipsBenchmarks();
 
         Console.WriteLine("================================================================================");
         Console.WriteLine("          ALL MICROBENCHMARKS COMPLETED SUCCESSFULLY                            ");
@@ -399,5 +400,139 @@ public static class Program
                 scores[i] = DistanceKernels.DotProduct(q, db.AsSpan(i * dimensions, dimensions));
             }
         });
+    }
+
+    private static void RunCsvSvdMipsBenchmarks()
+    {
+        Console.WriteLine("\n[4] Exact CSV-SVD Cauchy-Schwarz Branch-and-Bound MIPS (100K - 250K vectors):");
+        RunCsvSvdSuite(vecCount: 100_000, dims: 384, latentRank: 32, clusterCount: 256, indexRank: 48, indexClusters: 256, initialCand: 512);
+        RunCsvSvdSuite(vecCount: 100_000, dims: 768, latentRank: 40, clusterCount: 256, indexRank: 64, indexClusters: 256, initialCand: 512);
+        RunCsvSvdSuite(vecCount: 250_000, dims: 384, latentRank: 32, clusterCount: 512, indexRank: 48, indexClusters: 512, initialCand: 512);
+        RunCsvSvdSuite(vecCount: 250_000, dims: 768, latentRank: 40, clusterCount: 512, indexRank: 64, indexClusters: 512, initialCand: 512);
+    }
+
+    private static void RunCsvSvdSuite(int vecCount, int dims, int latentRank, int clusterCount, int indexRank, int indexClusters, int initialCand)
+    {
+        var rng = new Random(1337 + vecCount + dims);
+        float[,] bases = new float[latentRank, dims];
+        for (int r = 0; r < latentRank; r++)
+        {
+            double norm = 0;
+            for (int d = 0; d < dims; d++)
+            {
+                double x = rng.NextDouble() * 2.0 - 1.0;
+                bases[r, d] = (float)x;
+                norm += x * x;
+            }
+            float inv = (float)(1.0 / Math.Sqrt(norm));
+            for (int d = 0; d < dims; d++) bases[r, d] *= inv;
+        }
+
+        float[,] centers = new float[clusterCount, dims];
+        for (int c = 0; c < clusterCount; c++)
+        {
+            double norm = 0;
+            for (int d = 0; d < dims; d++)
+            {
+                double x = rng.NextDouble() * 2.0 - 1.0;
+                centers[c, d] = (float)x;
+                norm += x * x;
+            }
+            float inv = (float)(1.0 / Math.Sqrt(norm)) * 0.65f;
+            for (int d = 0; d < dims; d++) centers[c, d] *= inv;
+        }
+
+        using var storage = new InMemoryVectorStorage(dims);
+        float[] vec = new float[dims];
+        for (int i = 0; i < vecCount; i++)
+        {
+            int c = i % clusterCount;
+            for (int d = 0; d < dims; d++) vec[d] = centers[c, d];
+            for (int r = 0; r < latentRank; r++)
+            {
+                float w = (float)((rng.NextDouble() * 2.0 - 1.0) * (1.1 / Math.Sqrt(latentRank)));
+                for (int d = 0; d < dims; d++) vec[d] += w * bases[r, d];
+            }
+            for (int d = 0; d < dims; d++)
+                vec[d] += (float)((rng.NextDouble() * 2.0 - 1.0) * 0.015f);
+            storage.Append(vec);
+        }
+
+        var swBuild = Stopwatch.StartNew();
+        using var csvSvd = new CsvSvdMipsIndex(
+            storage,
+            rank: indexRank,
+            clusterCount: indexClusters,
+            initialCandidateCount: initialCand,
+            svdPowerIterations: 2,
+            kmeansIterations: 4);
+        swBuild.Stop();
+
+        using var brute = new VectorIndex(storage, leaveStorageOpen: true);
+
+        const int numQueries = 24;
+        float[][] queries = new float[numQueries][];
+        for (int q = 0; q < numQueries; q++)
+        {
+            float[] qr = new float[dims];
+            int c = rng.Next(clusterCount);
+            for (int d = 0; d < dims; d++) qr[d] = centers[c, d] * 1.4f;
+            for (int r = 0; r < latentRank; r++)
+            {
+                float w = (float)((rng.NextDouble() * 2.0 - 1.0) * (1.3 / Math.Sqrt(latentRank)));
+                for (int d = 0; d < dims; d++) qr[d] += w * bases[r, d];
+            }
+            for (int d = 0; d < dims; d++)
+                qr[d] += (float)((rng.NextDouble() * 2.0 - 1.0) * 0.02f);
+            queries[q] = qr;
+        }
+
+        // Warmup (ensure tiered JIT promotes SIMD hot loops)
+        for (int w = 0; w < 10; w++)
+        {
+            _ = brute.Search(queries[w % numQueries], topK: 10, target: GpuTarget.Cpu);
+            _ = csvSvd.Search(queries[w % numQueries], topK: 10, out _);
+        }
+
+        const int topK = 10;
+        var bruteResults = new SearchResult[numQueries][];
+        var swBrute = Stopwatch.StartNew();
+        for (int q = 0; q < numQueries; q++)
+        {
+            bruteResults[q] = brute.Search(queries[q], topK: topK, target: GpuTarget.Cpu);
+        }
+        swBrute.Stop();
+
+        double sumPruning = 0;
+        long sumRows = 0;
+        int fallbacks = 0;
+        int exactMatches = 0;
+        var swCsv = Stopwatch.StartNew();
+        for (int q = 0; q < numQueries; q++)
+        {
+            var res = csvSvd.Search(queries[q], topK: topK, out var stats);
+            sumPruning += stats.PruningRatio;
+            sumRows += stats.RowsEvaluated;
+            if (stats.UsedFullScanFallback) fallbacks++;
+
+            bool match = res.Length == bruteResults[q].Length;
+            for (int k = 0; k < topK && match; k++)
+            {
+                if (res[k].Id != bruteResults[q][k].Id || MathF.Abs(res[k].Score - bruteResults[q][k].Score) > 1e-3f)
+                    match = false;
+            }
+            if (match) exactMatches++;
+        }
+        swCsv.Stop();
+
+        double bruteMs = swBrute.Elapsed.TotalMilliseconds / numQueries;
+        double csvMs = swCsv.Elapsed.TotalMilliseconds / numQueries;
+        double avgPruning = (sumPruning / numQueries) * 100.0;
+        double avgRows = (double)sumRows / numQueries;
+
+        Console.WriteLine(
+            $"    {vecCount:N0} x {dims}D (r={indexRank}, K={indexClusters}, top{topK}): " +
+            $"Build={swBuild.Elapsed.TotalSeconds:F2}s | BruteSIMD={bruteMs:F2} ms | CsvSvd={csvMs:F2} ms ({bruteMs / csvMs:F2}x) | " +
+            $"Pruned={avgPruning:F1}% (eval={avgRows:F0}) | ExactRecall={exactMatches}/{numQueries} ({100.0 * exactMatches / numQueries:F1}%) | Fallbacks={fallbacks}");
     }
 }

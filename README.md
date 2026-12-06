@@ -68,7 +68,7 @@ GpuVectorAccelerator.BatchScanGpu(db, queries, scores, vectorCount: 50_000, dime
 
 ## What You Can Do
 
-- **Pick exact or approximate search:** Run parallel exact cosine/dot/L2 search (`VectorIndex`), zero-allocation HNSW graph search (`HnswVectorIndex`), or 32x-compressed IVF-PQ search (`IvfPqIndex`).
+- **Pick exact or approximate search:** Run parallel exact cosine/dot/L2 search (`VectorIndex`), certified 100%-exact Cauchy-Schwarz branch-and-bound MIPS (`CsvSvdMipsIndex` with randomized SVD + orthogonal FP16 centroids + ceiling-rounded FP16 residual norms), zero-allocation HNSW graph search (`HnswVectorIndex`), or 32x-compressed IVF-PQ search (`IvfPqIndex`).
 - **Fit your memory budget:** Store vectors in RAM (`InMemoryVectorStorage`), on disk via OS virtual memory (`MmfVectorStorage`), behind a strict byte-capped LRU cache (`PagedVectorStorage`), or as 1-bit packed binary codes (`BinaryVectorStorage`).
 - **Compress embeddings without losing speed:** Compute INT8, packed 4-bit UINT4, and Hadamard-rotated 1-bit RaBitQ similarities using vectorized AVX-512 / AVX2 kernels or portable fallbacks.
 - **Connect AI coding agents directly:** Run `Glacier.Vector.Host` over stdio JSON-RPC to expose `add_vector`, `search_vectors`, and `ping` via the Model Context Protocol.
@@ -91,6 +91,7 @@ Measured in Release on **AMD Ryzen AI 9 HX 370 (12C/24T Zen 5, AVX-512) + NVIDIA
 | Chunk Scan (`Dim=1536`, 100k vecs) | CPU INT8 / GPU SplitK-FP32 / GPU INT8 `dp4a` (cached) | **2.38 ms** / **2.76 ms** / **0.81 ms** | CPU FP32: **8.38 ms**; GPU INT8 incl. H2D: **18.38 ms** |
 | `HnswVectorIndex.Search` (Alloc vs Zero-Alloc) | 10k queries (`2k x 128D`) | **15.9 us** (184 B/q) vs **14.1 us** (**0 B/q**) | **62,952** vs **70,899 QPS** |
 | `IvfPqIndex.Search` (`K=32`, `nprobe=8`) | `2k x 128D` | **10.5 us/q** | **95,258 QPS** |
+| `CsvSvdMipsIndex.Search` (Exact `topK=10`) | `100k x 768D` / `250k x 384D` | **0.83 ms** (`4.78x`) / **1.41 ms** (`6.79x`) | **100.0% exact recall** (`99.5%`–`99.8%` pruned vs `VectorIndex` SIMD) |
 
 Reproduce locally:
 

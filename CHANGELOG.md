@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased (Documentation & Exception Hygiene)
+## v1.4.0
 
+- Added `CsvSvdMipsIndex` + `CsvSvdSearchStats`: exact Cauchy-Schwarz branch-and-bound Maximum Inner Product Search using randomized subspace iteration + MGS2, Q8 `W_tilde` + FP16 orthogonal centroids, ceiling-rounded FP16 residual bounds (`Float32ToFloat16Ceil`), AVX-512 upper bounds, 256-bin histogram filter, and automatic exact fallback (`3.78x–9.93x` faster than multi-core AVX-512 brute-force scan across 100K–250K vectors at `100.0%` exact recall).
+- Aligned `Glacier.Gpu` dependency to `1.3.0`.
 - Replaced all remaining bare `catch {}` blocks with `TryCudaCleanup`, narrowed cleanup catches, and `Trace.TraceWarning` diagnostics across `GpuVectorAccelerator`, `VectorStorage`, and `McpServer`.
 - Extended `Glacier.Vector.Benchmarks` to cover `MmfVectorStorage`, `PagedVectorStorage`, `BinaryVectorStorage`, and `IvfPqIndex`.
 - Split detailed architecture, MCP configuration, usage, and benchmark documentation into `docs/` and simplified `README.md`.

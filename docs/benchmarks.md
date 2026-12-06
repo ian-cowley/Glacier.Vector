@@ -66,3 +66,14 @@ When the database stays resident in VRAM via `storageId` and `storageVersion`, `
 | `PagedVectorStorage` (`256 KB` LRU) + `VectorIndex` | 6.20 ms ingest | 783.5 us/q | 1,276 QPS |
 | `BinaryVectorStorage` (`HammingDistance` scan) | 0.09 ms ingest | 31.9 us/q | 31,334 QPS |
 | `IvfPqIndex` (`K=32`, `nprobe=8`) | 25.4 ms train / 13.5 ms add | **10.5 us/q** | **95,258 QPS** |
+
+## 7. Exact CSV-SVD Cauchy-Schwarz Branch-and-Bound MIPS (`CsvSvdMipsIndex`, `100K` – `250K` Vectors)
+
+Measured across `24` structured queries (`topK = 10`) comparing exact `VectorIndex` multi-core CPU AVX-512 brute-force scan against `CsvSvdMipsIndex` (with ceiling-rounded FP16 `rho_i`/`delta_i` residual norms and automatic exact fallback):
+
+| Dataset & Parameters | Build Time | Brute-Force CPU SIMD | `CsvSvdMipsIndex` Exact | Speedup | Pruned (Avg Eval) | Exact Top-10 Recall |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100,000 x 384D` (`r=48, K=256`) | `0.15 s` | `3.96 ms` | **1.05 ms** | **3.78x** | `99.5%` (`512` rows) | **24/24 (100.0%)** |
+| `100,000 x 768D` (`r=64, K=256`) | `0.21 s` | `3.95 ms` | **0.83 ms** | **4.78x** | `99.5%` (`512` rows) | **24/24 (100.0%)** |
+| `250,000 x 384D` (`r=48, K=512`) | `0.40 s` | `9.55 ms` | **1.41 ms** | **6.79x** | `99.8%` (`512` rows) | **24/24 (100.0%)** |
+| `250,000 x 768D` (`r=64, K=512`) | `1.34 s` | `12.68 ms` | **2.61 ms** | **4.86x** | `99.8%` (`541` rows) | **24/24 (100.0%)** |
