@@ -15,8 +15,9 @@
    - `MmfVectorStorage` maps a persistent binary file into virtual address space (`float*`), grows via `Remap` with rollback on partial failure, maintains a crash-recovery sidecar metadata file, and truncates to exact size on shutdown.
    - `PagedVectorStorage` aligns page size to whole vector boundaries so a vector never straddles two LRU cache pages.
 
-3. **Indexing (`VectorIndex`, `HnswVectorIndex`, `IvfPqIndex`):**
+3. **Indexing (`VectorIndex`, `CsvSvdMipsIndex`, `HnswVectorIndex`, `IvfPqIndex`):**
    - `VectorIndex` coordinates `ReaderWriterLockSlim` synchronization and partitions large exact scans across thread-pool workers (`Parallel Block Pattern`) before merging thread-local bounded heaps.
+   - `CsvSvdMipsIndex` builds a randomized subspace-iteration SVD + MGS2 orthonormal basis (`_vr`), INT8-quantized parallel projections (`_wTildeQ8`, `_wTildeScales`), FP16 orthogonal centroids (`_centroidsF16`), and ceiling-rounded FP16 residual bounds (`Float32ToFloat16Ceil` for `_rhoF16` and `_deltaF16`). At query time, it computes Cauchy-Schwarz upper bounds with AVX-512 intrinsics, selects initial candidates via a 256-bin histogram filter, refines survivors tracked with generation-tagged `[ThreadStatic]` `SearchScratch` buffers, and triggers an exact fallback if needed so `CertifiedExact` remains `100%` exact.
    - `HnswVectorIndex` replaces per-query `PriorityQueue` heap allocations in `SearchLayer` with bounded struct heaps (`ValueMinHeap`, `ValueMaxHeap`) and `[ThreadStatic]` scratch buffers (`HnswSearchScratch`), delivering 0 bytes allocated per query on `Search(ReadOnlySpan<float>, Span<SearchResult>, int)`.
    - `IvfPqIndex` partitions space into `CentroidCount` Voronoi clusters via K-Means `L2DistanceSquared` routing, compresses residuals into sub-vector PQ codes (`SubVectorDim = 8` by default, 32x smaller than FP32), and scores queries with precomputed Asymmetric Distance Computation (ADC) lookup tables.
 
