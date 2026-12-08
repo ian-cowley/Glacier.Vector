@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.0
+
+- Added `EMeansClusterer` (`src/Glacier.Vector/Clustering/EMeansClusterer.cs`, `IsAotCompatible`, AVX-512/AVX2): mini-batch exponential-moving-average clustering based on Meta's *e-means* (`arXiv:2611.09501`, Table 2 scaling laws) with zero-allocation pooled scratch, periodic proportional-split dead-cluster revival, automatic small-`N` fallback, streaming `Fit(IVectorStorage, ...)`, and stateful online `UpdateBatch(...)` updates.
+- Added `IvfPqIndex.TrainEMeans(ReadOnlySpan<float>, ...)` and `IvfPqIndex.TrainEMeans(IVectorStorage, ...)` while keeping existing `Train(...)` 100% backwards-compatible.
+- Fixed the dead-cluster zero-centroid collapse bug in `CsvSvdMipsIndex.TrainResidualCentroids` via proportional-split revival and `EMeansClusterer` routing when `kmSampleCount >= 4 * cCount`, preserving `CertifiedExact == true` and `100%` exact recall.
+- Added `EMeansClustererTests` (`168/168` Release tests PASS) and `--emeans` benchmarks (`325.5 ms` on `100K×384D K=512`: `1.71×` faster than 5-iter Lloyd's, `7.67×` faster than 20-iter Lloyd's, `-12.1%` MSE, `0/512` dead clusters).
+
 ## v1.4.0
 
 - Added `CsvSvdMipsIndex` + `CsvSvdSearchStats`: exact Cauchy-Schwarz branch-and-bound Maximum Inner Product Search using randomized subspace iteration + MGS2, Q8 `W_tilde` + FP16 orthogonal centroids, ceiling-rounded FP16 residual bounds (`Float32ToFloat16Ceil`), AVX-512 upper bounds, 256-bin histogram filter, and automatic exact fallback (`3.78x–9.93x` faster than multi-core AVX-512 brute-force scan across 100K–250K vectors at `100.0%` exact recall).

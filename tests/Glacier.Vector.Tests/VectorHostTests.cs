@@ -63,7 +63,7 @@ namespace Glacier.Vector.Tests
             // 1: initialize
             Assert.Equal("2024-11-05", responses[0].RootElement.GetProperty("result").GetProperty("protocolVersion").GetString());
             Assert.Equal("Glacier.Vector", responses[0].RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString());
-            Assert.Equal("1.4.0", responses[0].RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
+            Assert.Equal("1.5.0", responses[0].RootElement.GetProperty("result").GetProperty("serverInfo").GetProperty("version").GetString());
 
             // 2: top-level ping
             Assert.Equal(JsonValueKind.Object, responses[1].RootElement.GetProperty("result").ValueKind);

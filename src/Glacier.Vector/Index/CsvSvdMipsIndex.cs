@@ -9,6 +9,7 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Vector.Clustering;
 using Glacier.Vector.Compute;
 using Glacier.Vector.Core;
 using Glacier.Vector.Storage;
@@ -62,6 +63,7 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
     public int Rank { get; }
     public int ClusterCount { get; }
     public int InitialCandidateCount { get; }
+    internal ReadOnlySpan<Half> CentroidsF16 => _centroidsF16;
 
     [ThreadStatic]
     private static SearchScratch? t_scratch;
@@ -429,6 +431,28 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
         int d = Dimensions;
         int cCount = ClusterCount;
 
+        // Route sufficiently populated residual slices through Meta e-means (eliminates empty-cluster
+        // collapse and tightens Cauchy-Schwarz residual bounds rho_i while staying fast).
+        if (sampleCount >= cCount * 4 && sampleCount >= 256 && cCount > 1)
+        {
+            double epochs = Math.Clamp(iterations * 0.5, 2.0, 3.0);
+            EMeansResult res = EMeansClusterer.Fit(
+                samples.AsSpan(0, checked((int)((long)sampleCount * d))),
+                sampleCount,
+                d,
+                cCount,
+                new EMeansOptions
+                {
+                    Epochs = epochs,
+                    Seed = 1337,
+                    RevivalInterval = 5,
+                    DeadCountFraction = 0.05f,
+                    ValidateFinite = false
+                });
+            res.Centroids.AsSpan().CopyTo(centroids);
+            return;
+        }
+
         int step = Math.Max(1, sampleCount / cCount);
         for (int c = 0; c < cCount; c++)
         {
@@ -438,8 +462,11 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
 
         int[] assignments = new int[sampleCount];
         int[] counts = new int[cCount];
+        float[] sums = new float[checked((int)((long)cCount * d))];
+        float[] floatCounts = new float[cCount];
         float[] centroidNormSq = new float[cCount];
         int parallelism = VectorConcurrency.GetEffectiveParallelism();
+        var rng = new Random(1337);
 
         for (int it = 0; it < iterations; it++)
         {
@@ -467,22 +494,30 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
                 assignments[s] = bestC;
             });
 
-            Array.Clear(centroids, 0, centroids.Length);
+            // Accumulate into separate sums buffer so empty clusters never collapse to the zero vector
+            Array.Clear(sums, 0, sums.Length);
             Array.Clear(counts, 0, counts.Length);
             for (int s = 0; s < sampleCount; s++)
             {
                 int c = assignments[s];
                 counts[c]++;
-                AddScaled(centroids.AsSpan(c * d, d), samples.AsSpan(s * d, d), 1.0f);
+                AddScaled(sums.AsSpan(c * d, d), samples.AsSpan(s * d, d), 1.0f);
             }
             for (int c = 0; c < cCount; c++)
             {
+                floatCounts[c] = counts[c];
                 if (counts[c] > 0)
                 {
                     float inv = 1.0f / counts[c];
-                    Span<float> row = centroids.AsSpan(c * d, d);
-                    for (int k = 0; k < d; k++) row[k] *= inv;
+                    Span<float> dst = centroids.AsSpan(c * d, d);
+                    ReadOnlySpan<float> src = sums.AsSpan(c * d, d);
+                    for (int k = 0; k < d; k++) dst[k] = src[k] * inv;
                 }
+            }
+
+            if (cCount > 1)
+            {
+                EMeansClusterer.ReviveDeadClusters(centroids, sums, floatCounts, cCount, d, deadCountFraction: 0.0f, rng);
             }
         }
     }

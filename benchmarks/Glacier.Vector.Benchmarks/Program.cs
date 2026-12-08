@@ -3,6 +3,7 @@ namespace Glacier.Vector.Benchmarks;
 using System;
 using System.Diagnostics;
 using BenchmarkDotNet.Running;
+using Glacier.Vector.Clustering;
 using Glacier.Vector.Compute;
 using Glacier.Vector.Core;
 using Glacier.Vector.Index;
@@ -18,6 +19,12 @@ public static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0].Equals("--emeans", StringComparison.OrdinalIgnoreCase))
+        {
+            RunEMeansBenchmarks();
+            return;
+        }
+
         Console.WriteLine("================================================================================");
         Console.WriteLine("          GLACIER.VECTOR MICROBENCHMARK & VERIFICATION SUITE                    ");
         Console.WriteLine("================================================================================");
@@ -27,6 +34,7 @@ public static class Program
         RunHnswSearchBenchmarks();
         RunStorageAndIvfPqBenchmarks();
         RunCsvSvdMipsBenchmarks();
+        RunEMeansBenchmarks();
 
         Console.WriteLine("================================================================================");
         Console.WriteLine("          ALL MICROBENCHMARKS COMPLETED SUCCESSFULLY                            ");
@@ -534,5 +542,267 @@ public static class Program
             $"    {vecCount:N0} x {dims}D (r={indexRank}, K={indexClusters}, top{topK}): " +
             $"Build={swBuild.Elapsed.TotalSeconds:F2}s | BruteSIMD={bruteMs:F2} ms | CsvSvd={csvMs:F2} ms ({bruteMs / csvMs:F2}x) | " +
             $"Pruned={avgPruning:F1}% (eval={avgRows:F0}) | ExactRecall={exactMatches}/{numQueries} ({100.0 * exactMatches / numQueries:F1}%) | Fallbacks={fallbacks}");
+    }
+
+    private static void RunEMeansBenchmarks()
+    {
+        Console.WriteLine("\n[5] Meta e-means (arXiv:2611.09501) vs Full-Batch Lloyd's K-Means & IVF-PQ Training:");
+
+        // JIT warmup
+        float[] warm = GenerateStructuredClusterData(4096, 64, 32, seed: 1);
+        _ = EMeansClusterer.Fit(warm, 4096, 64, 32, new EMeansOptions { Epochs = 2.0, Seed = 1337 });
+
+        RunEMeansCoarseSuite(n: 50_000, d: 384, k: 256);
+        RunEMeansCoarseSuite(n: 100_000, d: 384, k: 512);
+        RunEMeansCoarseSuite(n: 250_000, d: 384, k: 1024);
+
+        // End-to-end IvfPqIndex.Train (Lloyd) vs IvfPqIndex.TrainEMeans with multi-seed Recall@10
+        RunIvfPqEMeansEndToEndSuite(n: 20_000, d: 128, k: 256, nprobe: 16);
+        RunIvfPqEMeansEndToEndSuite(n: 50_000, d: 384, k: 256, nprobe: 16);
+    }
+
+    private static void RunEMeansCoarseSuite(int n, int d, int k)
+    {
+        float[] data = GenerateStructuredClusterData(n, d, k, seed: 42 + n + k);
+
+        var swL5 = Stopwatch.StartNew();
+        float[] cL5 = RunParallelLloyds(data, n, d, k, iterations: 5);
+        swL5.Stop();
+        (double mseL5, int deadL5) = EvaluateClusterQuality(data, n, d, cL5, k);
+
+        var swL20 = Stopwatch.StartNew();
+        float[] cL20 = RunParallelLloyds(data, n, d, k, iterations: 20);
+        swL20.Stop();
+        (double mseL20, int deadL20) = EvaluateClusterQuality(data, n, d, cL20, k);
+
+        var swE2 = Stopwatch.StartNew();
+        EMeansResult em2 = EMeansClusterer.Fit(data, n, d, k, new EMeansOptions { Epochs = 2.0, Seed = 1337 });
+        swE2.Stop();
+        (double mseE2, int deadE2) = EvaluateClusterQuality(data, n, d, em2.Centroids, k);
+
+        double msL5 = swL5.Elapsed.TotalMilliseconds;
+        double msL20 = swL20.Elapsed.TotalMilliseconds;
+        double msE2 = swE2.Elapsed.TotalMilliseconds;
+
+        Console.WriteLine($"    Coarse {n:N0} x {d}D (K={k}):");
+        Console.WriteLine($"      Lloyd (5 iter)  : {msL5,8:F1} ms | MSE={mseL5:F5} | Dead={deadL5}/{k}");
+        Console.WriteLine($"      Lloyd (20 iter) : {msL20,8:F1} ms | MSE={mseL20:F5} | Dead={deadL20}/{k}");
+        Console.WriteLine($"      e-means (T=2.0) : {msE2,8:F1} ms | MSE={mseE2:F5} | Dead={deadE2}/{k} | B={em2.BatchSize}, a0={em2.InitialAlpha:F3}, steps={em2.StepsExecuted}, rev={em2.DeadClusterRevivals} | vs L5={msL5 / msE2:F2}x, vs L20={msL20 / msE2:F2}x");
+    }
+
+    private static void RunIvfPqEMeansEndToEndSuite(int n, int d, int k, int nprobe)
+    {
+        int[] seeds = [11, 42, 777];
+        double sumMsL5 = 0, sumMsE2 = 0, sumRecL5 = 0, sumRecE2 = 0;
+
+        foreach (int seed in seeds)
+        {
+            float[] data = GenerateStructuredClusterData(n, d, k, seed: seed);
+
+            using var ivfL5 = new IvfPqIndex(d, centroidCount: k);
+            var swL5 = Stopwatch.StartNew();
+            ivfL5.Train(data, n, iterations: 5);
+            swL5.Stop();
+            for (int i = 0; i < n; i++) ivfL5.Add(data.AsSpan(i * d, d));
+
+            using var ivfE2 = new IvfPqIndex(d, centroidCount: k);
+            var swE2 = Stopwatch.StartNew();
+            ivfE2.TrainEMeans(data, n, epochs: 2.0, seed: seed);
+            swE2.Stop();
+            for (int i = 0; i < n; i++) ivfE2.Add(data.AsSpan(i * d, d));
+
+            sumMsL5 += swL5.Elapsed.TotalMilliseconds;
+            sumMsE2 += swE2.Elapsed.TotalMilliseconds;
+            sumRecL5 += MeasureIvfRecall10(ivfL5, data, n, d, queries: 30, nprobe: nprobe, seed: seed + 999);
+            sumRecE2 += MeasureIvfRecall10(ivfE2, data, n, d, queries: 30, nprobe: nprobe, seed: seed + 999);
+        }
+
+        double avgL5 = sumMsL5 / seeds.Length;
+        double avgE2 = sumMsE2 / seeds.Length;
+        Console.WriteLine(
+            $"    IvfPqIndex E2E ({n:N0} x {d}D, K={k}, M={d / 8}, 3-seed avg): " +
+            $"Lloyd(5)={avgL5:F1} ms (R@10={sumRecL5 / seeds.Length:P2}) vs " +
+            $"e-means(2.0)={avgE2:F1} ms ({avgL5 / avgE2:F2}x, R@10={sumRecE2 / seeds.Length:P2})");
+    }
+
+    private static float[] GenerateStructuredClusterData(int n, int d, int trueClusters, int seed)
+    {
+        var rng = new Random(seed);
+        int latentRank = Math.Min(32, d / 4);
+
+        float[] bases = new float[latentRank * d];
+        for (int r = 0; r < latentRank; r++)
+        {
+            double norm = 0;
+            for (int j = 0; j < d; j++) { float v = (float)(rng.NextDouble() * 2 - 1); bases[r * d + j] = v; norm += v * v; }
+            float inv = (float)(1.0 / Math.Sqrt(norm));
+            for (int j = 0; j < d; j++) bases[r * d + j] *= inv;
+        }
+
+        float[] centers = new float[trueClusters * d];
+        for (int c = 0; c < trueClusters; c++)
+        {
+            double norm = 0;
+            for (int j = 0; j < d; j++) { float v = (float)(rng.NextDouble() * 2 - 1); centers[c * d + j] = v; norm += v * v; }
+            float inv = (float)(1.0 / Math.Sqrt(norm)) * 0.75f;
+            for (int j = 0; j < d; j++) centers[c * d + j] *= inv;
+        }
+
+        double[] cdf = new double[trueClusters];
+        double totalW = 0;
+        for (int c = 0; c < trueClusters; c++) { totalW += 1.0 / Math.Pow(c + 5.0, 0.85); cdf[c] = totalW; }
+        for (int c = 0; c < trueClusters; c++) cdf[c] /= totalW;
+
+        float[] data = new float[checked((int)((long)n * d))];
+        for (int i = 0; i < n; i++)
+        {
+            int c = Array.BinarySearch(cdf, rng.NextDouble());
+            if (c < 0) c = ~c;
+            if (c >= trueClusters) c = trueClusters - 1;
+
+            int off = i * d;
+            Array.Copy(centers, c * d, data, off, d);
+            for (int r = 0; r < latentRank; r++)
+            {
+                float w = (float)((rng.NextDouble() * 2.0 - 1.0) * (0.45 / Math.Sqrt(latentRank)));
+                int bOff = r * d;
+                for (int j = 0; j < d; j++) data[off + j] += w * bases[bOff + j];
+            }
+            for (int j = 0; j < d; j++) data[off + j] += (float)((rng.NextDouble() * 2.0 - 1.0) * 0.025);
+        }
+        return data;
+    }
+
+    private static float[] RunParallelLloyds(float[] data, int n, int d, int k, int iterations)
+    {
+        float[] centroids = new float[k * d];
+        int step = Math.Max(1, n / k);
+        for (int c = 0; c < k; c++)
+            Array.Copy(data, ((int)(((long)c * step) % n)) * d, centroids, c * d, d);
+
+        int parallelism = VectorConcurrency.GetEffectiveParallelism();
+        int numParts = Math.Min(parallelism, Math.Max(1, n / 64));
+        int partSize = (n + numParts - 1) / numParts;
+        float[][] partSums = new float[numParts][];
+        int[][] partCounts = new int[numParts][];
+        for (int p = 0; p < numParts; p++) { partSums[p] = new float[k * d]; partCounts[p] = new int[k]; }
+        float[] sums = new float[k * d];
+        int[] counts = new int[k];
+
+        for (int iter = 0; iter < iterations; iter++)
+        {
+            System.Threading.Tasks.Parallel.For(0, numParts, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = parallelism }, p =>
+            {
+                float[] ls = partSums[p];
+                int[] lc = partCounts[p];
+                Array.Clear(ls);
+                Array.Clear(lc);
+                int start = p * partSize;
+                int end = Math.Min(start + partSize, n);
+                for (int i = start; i < end; i++)
+                {
+                    ReadOnlySpan<float> vec = data.AsSpan(i * d, d);
+                    int bestK = 0;
+                    float bestD = float.MaxValue;
+                    for (int c = 0; c < k; c++)
+                    {
+                        float dist = DistanceKernels.L2DistanceSquared(vec, centroids.AsSpan(c * d, d));
+                        if (dist < bestD) { bestD = dist; bestK = c; }
+                    }
+                    lc[bestK]++;
+                    int off = bestK * d;
+                    for (int j = 0; j < d; j++) ls[off + j] += vec[j];
+                }
+            });
+
+            Array.Clear(sums);
+            Array.Clear(counts);
+            for (int p = 0; p < numParts; p++)
+            {
+                for (int c = 0; c < k; c++) counts[c] += partCounts[p][c];
+                for (int j = 0; j < sums.Length; j++) sums[j] += partSums[p][j];
+            }
+            for (int c = 0; c < k; c++)
+            {
+                if (counts[c] > 0)
+                {
+                    float inv = 1.0f / counts[c];
+                    int off = c * d;
+                    for (int j = 0; j < d; j++) centroids[off + j] = sums[off + j] * inv;
+                }
+            }
+        }
+        return centroids;
+    }
+
+    private static (double mse, int deadClusters) EvaluateClusterQuality(float[] data, int n, int d, float[] centroids, int k)
+    {
+        float[] cNormSq = new float[k];
+        for (int c = 0; c < k; c++) cNormSq[c] = DistanceKernels.DotProduct(centroids.AsSpan(c * d, d), centroids.AsSpan(c * d, d));
+
+        int parallelism = VectorConcurrency.GetEffectiveParallelism();
+        double[] partSse = new double[parallelism];
+        int[][] partCounts = new int[parallelism][];
+        for (int p = 0; p < parallelism; p++) partCounts[p] = new int[k];
+        int partSize = (n + parallelism - 1) / parallelism;
+
+        System.Threading.Tasks.Parallel.For(0, parallelism, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = parallelism }, p =>
+        {
+            int start = p * partSize;
+            int end = Math.Min(start + partSize, n);
+            double sse = 0;
+            int[] counts = partCounts[p];
+            for (int i = start; i < end; i++)
+            {
+                ReadOnlySpan<float> vec = data.AsSpan(i * d, d);
+                float vNorm = DistanceKernels.DotProduct(vec, vec);
+                int bestK = 0;
+                float bestScore = float.MaxValue;
+                for (int c = 0; c < k; c++)
+                {
+                    float s = cNormSq[c] - 2.0f * DistanceKernels.DotProduct(vec, centroids.AsSpan(c * d, d));
+                    if (s < bestScore) { bestScore = s; bestK = c; }
+                }
+                sse += MathF.Max(0f, vNorm + bestScore);
+                counts[bestK]++;
+            }
+            partSse[p] = sse;
+        });
+
+        double totalSse = 0;
+        for (int p = 0; p < parallelism; p++) totalSse += partSse[p];
+        int dead = 0;
+        for (int c = 0; c < k; c++)
+        {
+            int cnt = 0;
+            for (int p = 0; p < parallelism; p++) cnt += partCounts[p][c];
+            if (cnt == 0) dead++;
+        }
+        return (totalSse / n, dead);
+    }
+
+    private static double MeasureIvfRecall10(IvfPqIndex ivf, float[] data, int n, int d, int queries, int nprobe, int seed)
+    {
+        var rng = new Random(seed);
+        const int topK = 10;
+        int hits = 0;
+        float[] q = new float[d];
+        for (int qi = 0; qi < queries; qi++)
+        {
+            int src = rng.Next(n);
+            for (int j = 0; j < d; j++) q[j] = data[src * d + j] + (float)((rng.NextDouble() - 0.5) * 0.04);
+
+            var exact = new (int id, float dist)[n];
+            for (int i = 0; i < n; i++)
+                exact[i] = (i, DistanceKernels.L2DistanceSquared(q, data.AsSpan(i * d, d)));
+            Array.Sort(exact, (a, b) => a.dist.CompareTo(b.dist));
+
+            var gt = new System.Collections.Generic.HashSet<int>();
+            for (int i = 0; i < topK; i++) gt.Add(exact[i].id);
+
+            var approx = ivf.Search(q, topK, nprobe);
+            foreach (var r in approx) if (gt.Contains(r.Id)) hits++;
+        }
+        return hits / (double)(queries * topK);
     }
 }
