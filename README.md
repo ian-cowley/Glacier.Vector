@@ -2,13 +2,14 @@
 
 # Glacier.Vector
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet Version](https://img.shields.io/nuget/v/Glacier.Vector.svg)](https://www.nuget.org/packages/Glacier.Vector/)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/Glacier.Vector.svg)](https://www.nuget.org/packages/Glacier.Vector/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Vector` is an embedded vector search engine and similarity toolkit for C# and .NET 10.
+`Glacier.Vector` is an embedded vector search engine and similarity toolkit for C# and .NET 10+.
 
 If you are building retrieval-augmented generation (RAG), semantic search, clustering, or local agent memory inside a .NET application, you often have to run an external Python/C++ vector service or marshal large float arrays across HTTP. `Glacier.Vector` keeps indexing, storage, quantization, and search in-process inside a single Native AOT-compatible .NET library—complete with exact scans, HNSW and IVF-PQ indexes, memory-mapped storage for datasets larger than RAM, and an optional stdio MCP server.
 
