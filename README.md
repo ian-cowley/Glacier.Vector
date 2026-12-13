@@ -8,108 +8,85 @@
 [![NuGet Version](https://img.shields.io/nuget/v/Glacier.Vector.svg)](https://www.nuget.org/packages/Glacier.Vector/)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/Glacier.Vector.svg)](https://www.nuget.org/packages/Glacier.Vector/)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
+[![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-06b6d4.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Vector` is an embedded vector search engine and similarity toolkit for C# and .NET 10+.
+`Glacier.Vector` is an embedded vector similarity and quantization engine for `.NET 10+`. Instead of standing up an external vector service or marshaling float arrays across HTTP, you get exact scans, HNSW, IVF-PQ, memory-mapped storage, and a stdio MCP server directly inside your application process.
 
-If you are building retrieval-augmented generation (RAG), semantic search, clustering, or local agent memory inside a .NET application, you often have to run an external Python/C++ vector service or marshal large float arrays across HTTP. `Glacier.Vector` keeps indexing, storage, quantization, and search in-process inside a single Native AOT-compatible .NET library—complete with exact scans, HNSW and IVF-PQ indexes, memory-mapped storage for datasets larger than RAM, and an optional stdio MCP server.
+Its compute layer dispatches `Vector512`, AVX2 `dp4a`/FMA, `Vector128`, or direct NVIDIA CUDA PTX (`nvcuda.dll` / `libcuda.so.1`) kernels over contiguous storage chunks. Zero-allocation `HnswVectorIndex` queries run with `0 B` heap allocations via `[ThreadStatic]` scratch heaps, while `CsvSvdMipsIndex` certifies `100.0%` exact top-K inner-product recall while pruning `99.5%–99.8%` of rows.
 
-Read the background write-up: [I built a zero-dependency C# vector database that saturates DDR5 RAM bandwidth](https://dev.to/iancowley/i-built-a-zero-dependency-c-vector-database-that-saturates-ddr5-ram-bandwidth-5f9a).
+![Glacier.Vector Overview](assets/overview.jpg)
 
-## Install
+## Quick Start
 
 ```bash
 dotnet add package Glacier.Vector
 ```
 
-## Quick Start
-
-### Add and Search Embeddings In Memory
+Add embeddings to RAM and run exact or zero-allocation HNSW similarity search:
 
 ```csharp
-using Glacier.Vector.Index;
-using Glacier.Vector.Storage;
-
-using var storage = new InMemoryVectorStorage(dimensions: 1536);
-using var index = new VectorIndex(storage);
-
-float[] docVector = new float[1536];
-docVector[0] = 1.0f;
-index.Add(docVector, metadata: "Greeting message");
-
-float[] query = new float[1536];
-query[0] = 1.0f;
-SearchResult[] hits = index.Search(query, topK: 5);
-
-foreach (SearchResult hit in hits)
-{
-    Console.WriteLine($"ID={hit.Id}, Score={hit.Score:F4}, Metadata={hit.Metadata}");
-}
-```
-
-### Zero-Allocation HNSW Search & Batch GPU Scan
-
-```csharp
-using Glacier.Vector.Compute;
 using Glacier.Vector.Core;
 using Glacier.Vector.Index;
 using Glacier.Vector.Storage;
 
 using var storage = new InMemoryVectorStorage(dimensions: 128);
+using var exact = new VectorIndex(storage, leaveStorageOpen: true);
 using var hnsw = new HnswVectorIndex(storage, m: 16, efConstruction: 64);
 
-Span<SearchResult> topK = stackalloc SearchResult[10];
-int found = hnsw.Search(new float[128], topK, efSearch: 64);
+float[] doc = new float[128];
+doc[0] = 1.0f;
+exact.Add(doc, metadata: "Greeting message");
+hnsw.Add(0, doc);
 
-// Optional 2D batch scan on NVIDIA CUDA (falls back automatically when unavailable)
-float[] db = new float[50_000 * 128];
-float[] queries = new float[32 * 128];
-float[] scores = new float[50_000 * 32];
-GpuVectorAccelerator.BatchScanGpu(db, queries, scores, vectorCount: 50_000, dimensions: 128, batchSize: 32, target: GpuTarget.Auto);
+float[] query = new float[128];
+query[0] = 1.0f;
+SearchResult[] exactHits = exact.Search(query, topK: 5);
+
+Span<SearchResult> hnswHits = stackalloc SearchResult[5];
+int found = hnsw.Search(query, hnswHits, efSearch: 64);
 ```
 
-## What You Can Do
+## Capabilities & Highlights
 
-- **Pick exact or approximate search:** Run parallel exact cosine/dot/L2 search (`VectorIndex`), certified 100%-exact Cauchy-Schwarz branch-and-bound MIPS (`CsvSvdMipsIndex` with randomized SVD + orthogonal FP16 centroids + ceiling-rounded FP16 residual norms), zero-allocation HNSW graph search (`HnswVectorIndex`), or 32x-compressed IVF-PQ search (`IvfPqIndex`).
-- **Fit your memory budget:** Store vectors in RAM (`InMemoryVectorStorage`), on disk via OS virtual memory (`MmfVectorStorage`), behind a strict byte-capped LRU cache (`PagedVectorStorage`), or as 1-bit packed binary codes (`BinaryVectorStorage`).
-- **Compress embeddings without losing speed:** Compute INT8, packed 4-bit UINT4, and Hadamard-rotated 1-bit RaBitQ similarities using vectorized AVX-512 / AVX2 kernels or portable fallbacks.
-- **Connect AI coding agents directly:** Run `Glacier.Vector.Host` over stdio JSON-RPC to expose `add_vector`, `search_vectors`, and `ping` via the Model Context Protocol.
-
-## Platform & Compatibility
-
-- Runs on Windows, Linux, and macOS (.NET 10, Native AOT compatible).
-- Optional GPU scanning uses NVIDIA CUDA driver bindings (`nvcuda.dll` / `libcuda.so.1`) and falls back automatically to multi-core CPU SIMD when unavailable.
-- Caching database chunks in VRAM via `storageId` / `storageVersion` lets GPU `SplitK-FP32` and `dp4a` INT8 scans outrun multi-core CPU SIMD, whereas one-shot uncached INT8 scans pay host-to-device PCIe transfer cost on every call.
+- **Exact & Approximate Indexes:** Choose parallel exact search (`VectorIndex`), certified Cauchy-Schwarz branch-and-bound MIPS (`CsvSvdMipsIndex`), zero-alloc HNSW (`HnswVectorIndex`), or 32x-compressed IVF-PQ (`IvfPqIndex`).
+- **Flexible Storage (`IVectorStorage`):** Store vectors in chunked RAM (`InMemoryVectorStorage`), crash-recoverable OS virtual memory (`MmfVectorStorage`), byte-capped LRU disk pages (`PagedVectorStorage`), or packed 1-bit codes (`BinaryVectorStorage`).
+- **SIMD & Quantized Kernels:** Accelerate FP32, INT8, UINT4, and Hadamard-rotated 1-bit RaBitQ similarities via AVX-512 / AVX2, or run VRAM-cached `SplitK-FP32` and `dp4a` batch scans on NVIDIA CUDA (`GpuTarget.Auto`).
+- **Native AOT MCP Host (`Glacier.Vector.Host`):** Expose `add_vector`, `search_vectors`, and `ping` over stdio JSON-RPC 2.0 with zero reflection.
 
 ## Benchmarks
 
-Measured in Release on **AMD Ryzen AI 9 HX 370 (12C/24T Zen 5, AVX-512) + NVIDIA GeForce RTX 4060 Laptop GPU (8 GB), 31 GB RAM, Windows 11, .NET 10.0.15 (.NET SDK 11.0.100)**:
+Measured in `Release` on AMD Ryzen AI 9 HX 370 (Zen 5, AVX-512) + NVIDIA RTX 4060 Laptop GPU (`.NET 10.0.15`):
 
 | Workload | Scope | Measured Result | Notes |
 | :--- | :--- | ---: | :--- |
-| `DistanceKernels` (`Dim=1536`, FP32 / INT8 / UINT4) | Single pair | **61.4 ns** / **15.9 ns** / **4.7 ns** | 16.3 / **62.9** / **213.2 MOps/s** |
-| `HadamardProjection.RotateAndBinarize` | `Dim=1536` (`pad 2048`) | **0.63 us** | **1,574.8 kVec/s** |
-| Chunk Scan (`Dim=128`, 100k vecs) | CPU INT8 / GPU SplitK-FP32 / GPU INT8 `dp4a` (cached) | **0.22 ms** / **0.37 ms** / **0.20 ms** | CPU FP32: **1.15 ms**; GPU INT8 incl. H2D: **1.47 ms** |
-| Chunk Scan (`Dim=1536`, 100k vecs) | CPU INT8 / GPU SplitK-FP32 / GPU INT8 `dp4a` (cached) | **2.38 ms** / **2.76 ms** / **0.81 ms** | CPU FP32: **8.38 ms**; GPU INT8 incl. H2D: **18.38 ms** |
-| `HnswVectorIndex.Search` (Alloc vs Zero-Alloc) | 10k queries (`2k x 128D`) | **15.9 us** (184 B/q) vs **14.1 us** (**0 B/q**) | **62,952** vs **70,899 QPS** |
-| `IvfPqIndex.Search` (`K=32`, `nprobe=8`) | `2k x 128D` | **10.5 us/q** | **95,258 QPS** |
-| `CsvSvdMipsIndex.Search` (Exact `topK=10`) | `100k x 768D` / `250k x 384D` | **0.83 ms** (`4.78x`) / **1.41 ms** (`6.79x`) | **100.0% exact recall** (`99.5%`–`99.8%` pruned vs `VectorIndex` SIMD) |
+| `DistanceKernels` (`1536D`, FP32 / INT8 / UINT4) | Single pair | `61.4 ns` / `15.9 ns` / `4.7 ns` | `16.3` / `62.9` / `213.2 MOps/s` |
+| `HnswVectorIndex.Search` (Zero-Alloc) | 10k queries (`2k x 128D`) | `14.1 us/q` (`70,899 QPS`) | `0 B/query` (`[ThreadStatic]` scratch) |
+| `IvfPqIndex.Search` (`K=32`, `nprobe=8`) | `2k x 128D` | `10.5 us/q` (`95,258 QPS`) | 32x compressed residuals |
+| `CsvSvdMipsIndex.Search` (Exact `topK=10`) | `100k x 768D` / `250k x 384D` | `0.83 ms` / `1.41 ms` | `100.0%` exact recall (`99.5%–99.8%` pruned) |
+| Chunk Scan (`1536D`, 100k vecs, cached) | CPU INT8 vs GPU `dp4a` | `2.38 ms` vs `0.81 ms` | CPU FP32: `8.38 ms` |
 
-Reproduce locally:
+## Go Deeper
 
-```bash
-dotnet run --project benchmarks/Glacier.Vector.Benchmarks/Glacier.Vector.Benchmarks.csproj -c Release
-```
+- [Getting Started Tutorial](docs/tutorials/01_getting_started.md) — First exact and HNSW vector index in 5 minutes
+- [User Manual](docs/manual.md) — Storage backends, HNSW/IVF-PQ/CsvSvd tuning, Hadamard compression, and GPU batch scans
+- [Architecture](docs/architecture.md) — Chunk layout, SIMD dispatch, zero-alloc heaps, and CUDA VRAM caching
+- [Benchmarks](docs/benchmarks.md) — Complete kernel, scan, HNSW, IVF-PQ, and storage measurements
+- [MCP Server Setup](docs/mcp.md) · [Sample Demo](samples/Glacier.Vector.Demo/Program.cs) · [Changelog](CHANGELOG.md)
 
-## Documentation
+## Part of the Glacier Ecosystem
 
-- [User Manual](docs/manual.md) — storage choices, exact/HNSW/IVF-PQ tuning, distance kernels, Hadamard 1-bit compression, and GPU scans
-- [Architecture](docs/architecture.md) — chunk layout, SIMD intrinsics dispatch, zero-alloc HNSW heaps, and CUDA VRAM cache design
-- [Benchmarks](docs/benchmarks.md) — complete kernel, scan, HNSW, IVF-PQ, and storage measurements
-- [MCP Server Setup](docs/mcp.md) — building and configuring `Glacier.Vector.Host` for MCP clients
-- [Changelog](CHANGELOG.md) — release notes
+`Glacier.Vector` powers semantic recall across the **[Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem)**:
 
-## License & Credits
+- [Glacier.Rag](https://github.com/ian-cowley/Glacier.Rag) — Combines `HnswVectorIndex` with `Glacier.Graph` CSR traversal for GraphRAG
+- [Glacier.MemEx](https://github.com/ian-cowley/Glacier.MemEx) — Two-tier Hadamard 1-bit + FP32 episodic trace recall
+- [Glacier.Bundle](https://github.com/ian-cowley/Glacier.Bundle) — Compiles vector hits alongside tabular, graph, and Markdown slices
+- [Glacier.Graph](https://github.com/ian-cowley/Glacier.Graph) — Companion Forward-Star & CSR graph database
 
-Licensed under the [MIT License](LICENSE).
+## Credits & Support
 
-Developed by Ian Cowley, Antigravity (Google DeepMind) and Claude.
+Created by **Ian Cowley** — **[Glacier Software](https://glaciersoftware.dev/)** · Developed with Antigravity (Google DeepMind) and Claude · [MIT License](LICENSE)
+
+- **Website & Docs:** [glaciersoftware.dev](https://glaciersoftware.dev/)
+- **All Repositories:** [github.com/ian-cowley](https://github.com/ian-cowley)
+- **GitHub Sponsors:** [github.com/sponsors/ian-cowley](https://github.com/sponsors/ian-cowley)
+- **Buy Me a Coffee:** [buymeacoffee.com/glaciersoftware](https://buymeacoffee.com/glaciersoftware)

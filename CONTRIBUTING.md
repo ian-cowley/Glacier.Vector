@@ -37,7 +37,7 @@ By participating in this project, you are expected to uphold our Code of Conduct
 
 ## Style Guide
 *   Use standard C# coding conventions.
-*   Ensure all public methods have XML documentation.
+*   Verify all public methods have XML documentation.
 *   Performance-critical code should be benchmarked using BenchmarkDotNet (if applicable).
 
 ## Questions?
