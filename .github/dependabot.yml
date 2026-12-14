@@ -5,8 +5,21 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
   - package-ecosystem: "nuget"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      nuget-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "Microsoft.Extensions.*"
+      microsoft-extensions:
+        patterns:
+          - "Microsoft.Extensions.*"
