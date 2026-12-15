@@ -26,6 +26,8 @@ public sealed unsafe class IvfPqIndex : IDisposable
     public int SubVectorCount { get; }     // M sub-vectors
     public int SubVectorDim { get; }       // d* = Dimensions / SubVectorCount (typically 8 for 32x compression)
     public int Count => Volatile.Read(ref _totalCount);
+    public int DeletedCount => _tombstones.DeletedCount;
+    public int ActiveCount => Math.Max(0, Volatile.Read(ref _totalCount) - _tombstones.DeletedCount);
     public bool IsTrained => Volatile.Read(ref _isTrained);
 
     private readonly float[] _coarseCentroids; // K * Dimensions
@@ -35,6 +37,7 @@ public sealed unsafe class IvfPqIndex : IDisposable
     private readonly List<int>[] _invertedIds;
     private readonly List<byte>[] _invertedCodes;
     private readonly List<string> _metadata = new();
+    private readonly TombstoneSet _tombstones = new();
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.SupportsRecursion);
 
     private int _totalCount = 0;
@@ -779,6 +782,7 @@ public sealed unsafe class IvfPqIndex : IDisposable
                 int id = _totalCount;
                 Volatile.Write(ref _totalCount, id + 1);
                 _metadata.Add(metadata ?? string.Empty);
+                _tombstones.EnsureCapacity(id + 1);
 
                 // 1. Assign to coarse centroid
                 int nearestK = FindNearestCoarseCentroid(vector);
@@ -848,6 +852,38 @@ public sealed unsafe class IvfPqIndex : IDisposable
     }
 
     /// <summary>
+    /// Marks <paramref name="id"/> as soft-deleted so it is excluded from all future searches.
+    /// </summary>
+    public bool Delete(int id)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        EnterWriteLockSafe();
+        try
+        {
+            return _tombstones.MarkDeleted(id, _totalCount);
+        }
+        finally
+        {
+            _rwLock.ExitWriteLock();
+        }
+    }
+
+    public bool IsDeleted(int id)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        EnterReadLockSafe();
+        try
+        {
+            if ((uint)id >= (uint)_totalCount) return false;
+            return _tombstones.IsDeleted(id);
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
     /// Performs Asymmetric Distance Computation (ADC) search over top-nprobe coarse inverted lists.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -860,114 +896,198 @@ public sealed unsafe class IvfPqIndex : IDisposable
         EnterReadLockSafe();
         try
         {
-            if (_totalCount == 0 || topK <= 0) return Array.Empty<SearchResult>();
-
-            int actualProbe = Math.Clamp(nprobe, 1, CentroidCount);
-
-            var centroidHeapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(actualProbe + 1);
-            float[] rentedLut = ArrayPool<float>.Shared.Rent(SubVectorCount * 256);
-            var globalHeapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(topK + 1);
-
-            try
-            {
-                // 1. Route to top-nprobe coarse centroids using minimum L2DistanceSquared via zero-alloc ValueMaxHeap.
-                var topCentroids = new ValueMaxHeap(centroidHeapBuf);
-                for (int k = 0; k < CentroidCount; k++)
-                {
-                    ReadOnlySpan<float> centroid = _coarseCentroids.AsSpan(k * Dimensions, Dimensions);
-                    float dist = DistanceKernels.L2DistanceSquared(query, centroid);
-                    if (topCentroids.Count < actualProbe)
-                    {
-                        topCentroids.Enqueue(k, dist);
-                    }
-                    else if (topCentroids.Peek(out _, out float worstCentroidDist) && dist < worstCentroidDist)
-                    {
-                        topCentroids.TryDequeue(out _, out _);
-                        topCentroids.Enqueue(k, dist);
-                    }
-                }
-
-                // 2. Precompute Asymmetric Distance Lookup Table (LUT): M x 256 floats
-                Span<float> lut = rentedLut.AsSpan(0, SubVectorCount * 256);
-                PrecomputeLut(query, lut);
-
-                // 3. Scan quantized vectors in top-nprobe inverted lists using LUT and ValueMaxHeap
-                var globalQueue = new ValueMaxHeap(globalHeapBuf);
-                int mCount = SubVectorCount;
-                float worstDist = float.MinValue;
-
-                fixed (float* pLut = lut)
-                {
-                    while (topCentroids.TryDequeue(out int listId, out _))
-                    {
-                        ReadOnlySpan<int> ids = CollectionsMarshal.AsSpan(_invertedIds[listId]);
-                        ReadOnlySpan<byte> codes = CollectionsMarshal.AsSpan(_invertedCodes[listId]);
-                        int listCount = ids.Length;
-                        if (listCount == 0) continue;
-
-                        fixed (int* pIds = ids)
-                        fixed (byte* pCodes = codes)
-                        {
-                            for (int i = 0; i < listCount; i++)
-                            {
-                                byte* pCode = pCodes + (nint)i * mCount;
-                                float d0 = 0f, d1 = 0f, d2 = 0f, d3 = 0f;
-                                float* lutPtr = pLut;
-                                int m = 0;
-
-                                for (; m <= mCount - 4; m += 4, lutPtr += 1024)
-                                {
-                                    d0 += lutPtr[pCode[m]];
-                                    d1 += lutPtr[256 + pCode[m + 1]];
-                                    d2 += lutPtr[512 + pCode[m + 2]];
-                                    d3 += lutPtr[768 + pCode[m + 3]];
-                                }
-
-                                float dist = (d0 + d1) + (d2 + d3);
-                                for (; m < mCount; m++, lutPtr += 256)
-                                {
-                                    dist += lutPtr[pCode[m]];
-                                }
-
-                                if (globalQueue.Count < topK)
-                                {
-                                    globalQueue.Enqueue(pIds[i], dist);
-                                    if (globalQueue.Count == topK)
-                                    {
-                                        globalQueue.Peek(out _, out worstDist);
-                                    }
-                                }
-                                else if (dist < worstDist)
-                                {
-                                    globalQueue.TryDequeue(out _, out _);
-                                    globalQueue.Enqueue(pIds[i], dist);
-                                    globalQueue.Peek(out _, out worstDist);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                var results = new SearchResult[globalQueue.Count];
-                int metaCount = _metadata.Count;
-                for (int i = results.Length - 1; i >= 0; i--)
-                {
-                    globalQueue.TryDequeue(out int id, out float dist);
-                    string meta = (id < metaCount) ? _metadata[id] : string.Empty;
-                    results[i] = new SearchResult(id, -dist, meta);
-                }
-                return results;
-            }
-            finally
-            {
-                ArrayPool<(int Id, float Dist)>.Shared.Return(centroidHeapBuf);
-                ArrayPool<float>.Shared.Return(rentedLut);
-                ArrayPool<(int Id, float Dist)>.Shared.Return(globalHeapBuf);
-            }
+            return SearchCoreLocked(query, topK, nprobe, ReadOnlySpan<ulong>.Empty, predicate: null);
         }
         finally
         {
             _rwLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// Performs filtered IVF-PQ ADC search using a precomputed bitmask, boosting <paramref name="nprobe"/>
+    /// adaptively when filter selectivity is low.
+    /// </summary>
+    public SearchResult[] SearchFiltered(
+        ReadOnlySpan<float> query,
+        int topK,
+        ReadOnlySpan<ulong> allowedBitmask,
+        int nprobe = 16)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        if (query.Length != Dimensions)
+            throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+        if (topK <= 0 || allowedBitmask.IsEmpty) return Array.Empty<SearchResult>();
+
+        EnterReadLockSafe();
+        try
+        {
+            int matches = FilteredSearchHelper.CountSetBits(allowedBitmask, _totalCount);
+            if (matches == 0) return Array.Empty<SearchResult>();
+
+            double selectivity = matches / (double)Math.Max(1, _totalCount);
+            int adaptedProbe = selectivity < FilteredSearchHelper.LowSelectivityThreshold
+                ? CentroidCount
+                : Math.Clamp((int)Math.Ceiling(nprobe / Math.Max(selectivity, 0.1)), nprobe, CentroidCount);
+
+            return SearchCoreLocked(query, topK, adaptedProbe, allowedBitmask, predicate: null);
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// Performs filtered IVF-PQ ADC search evaluating <paramref name="predicate"/> over each candidate's ID and metadata.
+    /// </summary>
+    public SearchResult[] SearchFiltered(
+        ReadOnlySpan<float> query,
+        int topK,
+        VectorFilterPredicate predicate,
+        int nprobe = 16)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        ArgumentNullException.ThrowIfNull(predicate);
+        if (query.Length != Dimensions)
+            throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+        if (topK <= 0) return Array.Empty<SearchResult>();
+
+        EnterReadLockSafe();
+        try
+        {
+            var results = SearchCoreLocked(query, topK, Math.Min(CentroidCount, Math.Max(nprobe * 2, nprobe)), ReadOnlySpan<ulong>.Empty, predicate);
+            if (results.Length < topK && nprobe * 2 < CentroidCount)
+            {
+                results = SearchCoreLocked(query, topK, CentroidCount, ReadOnlySpan<ulong>.Empty, predicate);
+            }
+            return results;
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private SearchResult[] SearchCoreLocked(
+        ReadOnlySpan<float> query,
+        int topK,
+        int nprobe,
+        ReadOnlySpan<ulong> allowedBitmask,
+        VectorFilterPredicate? predicate)
+    {
+        if (_totalCount == 0 || topK <= 0) return Array.Empty<SearchResult>();
+
+        int actualProbe = Math.Clamp(nprobe, 1, CentroidCount);
+        bool checkDeleted = _tombstones.HasAnyDeleted;
+        bool hasBitmask = !allowedBitmask.IsEmpty;
+        bool hasPred = predicate is not null;
+        int metaCount = _metadata.Count;
+
+        var centroidHeapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(actualProbe + 1);
+        float[] rentedLut = ArrayPool<float>.Shared.Rent(SubVectorCount * 256);
+        var globalHeapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(topK + 1);
+
+        try
+        {
+            // 1. Route to top-nprobe coarse centroids using minimum L2DistanceSquared via zero-alloc ValueMaxHeap.
+            var topCentroids = new ValueMaxHeap(centroidHeapBuf);
+            for (int k = 0; k < CentroidCount; k++)
+            {
+                ReadOnlySpan<float> centroid = _coarseCentroids.AsSpan(k * Dimensions, Dimensions);
+                float dist = DistanceKernels.L2DistanceSquared(query, centroid);
+                if (topCentroids.Count < actualProbe)
+                {
+                    topCentroids.Enqueue(k, dist);
+                }
+                else if (topCentroids.Peek(out _, out float worstCentroidDist) && dist < worstCentroidDist)
+                {
+                    topCentroids.TryDequeue(out _, out _);
+                    topCentroids.Enqueue(k, dist);
+                }
+            }
+
+            // 2. Precompute Asymmetric Distance Lookup Table (LUT): M x 256 floats
+            Span<float> lut = rentedLut.AsSpan(0, SubVectorCount * 256);
+            PrecomputeLut(query, lut);
+
+            // 3. Scan quantized vectors in top-nprobe inverted lists using LUT and ValueMaxHeap
+            var globalQueue = new ValueMaxHeap(globalHeapBuf);
+            int mCount = SubVectorCount;
+            float worstDist = float.MinValue;
+
+            fixed (float* pLut = lut)
+            {
+                while (topCentroids.TryDequeue(out int listId, out _))
+                {
+                    ReadOnlySpan<int> ids = CollectionsMarshal.AsSpan(_invertedIds[listId]);
+                    ReadOnlySpan<byte> codes = CollectionsMarshal.AsSpan(_invertedCodes[listId]);
+                    int listCount = ids.Length;
+                    if (listCount == 0) continue;
+
+                    fixed (int* pIds = ids)
+                    fixed (byte* pCodes = codes)
+                    {
+                        for (int i = 0; i < listCount; i++)
+                        {
+                            int docId = pIds[i];
+                            if (checkDeleted && _tombstones.IsDeleted(docId)) continue;
+                            if (hasBitmask && !FilteredSearchHelper.IsBitSet(allowedBitmask, docId)) continue;
+                            if (hasPred && !predicate!(docId, docId < metaCount ? _metadata[docId] : string.Empty)) continue;
+
+                            byte* pCode = pCodes + (nint)i * mCount;
+                            float d0 = 0f, d1 = 0f, d2 = 0f, d3 = 0f;
+                            float* lutPtr = pLut;
+                            int m = 0;
+
+                            for (; m <= mCount - 4; m += 4, lutPtr += 1024)
+                            {
+                                d0 += lutPtr[pCode[m]];
+                                d1 += lutPtr[256 + pCode[m + 1]];
+                                d2 += lutPtr[512 + pCode[m + 2]];
+                                d3 += lutPtr[768 + pCode[m + 3]];
+                            }
+
+                            float dist = (d0 + d1) + (d2 + d3);
+                            for (; m < mCount; m++, lutPtr += 256)
+                            {
+                                dist += lutPtr[pCode[m]];
+                            }
+
+                            if (globalQueue.Count < topK)
+                            {
+                                globalQueue.Enqueue(docId, dist);
+                                if (globalQueue.Count == topK)
+                                {
+                                    globalQueue.Peek(out _, out worstDist);
+                                }
+                            }
+                            else if (dist < worstDist)
+                            {
+                                globalQueue.TryDequeue(out _, out _);
+                                globalQueue.Enqueue(docId, dist);
+                                globalQueue.Peek(out _, out worstDist);
+                            }
+                        }
+                    }
+                }
+            }
+
+            var results = new SearchResult[globalQueue.Count];
+            for (int i = results.Length - 1; i >= 0; i--)
+            {
+                globalQueue.TryDequeue(out int id, out float dist);
+                string meta = (id < metaCount) ? _metadata[id] : string.Empty;
+                results[i] = new SearchResult(id, -dist, meta);
+            }
+            return results;
+        }
+        finally
+        {
+            ArrayPool<(int Id, float Dist)>.Shared.Return(centroidHeapBuf);
+            ArrayPool<float>.Shared.Return(rentedLut);
+            ArrayPool<(int Id, float Dist)>.Shared.Return(globalHeapBuf);
         }
     }
 

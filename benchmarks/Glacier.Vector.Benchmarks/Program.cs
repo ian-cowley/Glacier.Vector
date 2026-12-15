@@ -25,6 +25,12 @@ public static class Program
             return;
         }
 
+        if (args.Length > 0 && args[0].Equals("--v2", StringComparison.OrdinalIgnoreCase))
+        {
+            RunV2Benchmarks();
+            return;
+        }
+
         Console.WriteLine("================================================================================");
         Console.WriteLine("          GLACIER.VECTOR MICROBENCHMARK & VERIFICATION SUITE                    ");
         Console.WriteLine("================================================================================");
@@ -35,6 +41,7 @@ public static class Program
         RunStorageAndIvfPqBenchmarks();
         RunCsvSvdMipsBenchmarks();
         RunEMeansBenchmarks();
+        RunV2Benchmarks();
 
         Console.WriteLine("================================================================================");
         Console.WriteLine("          ALL MICROBENCHMARKS COMPLETED SUCCESSFULLY                            ");
@@ -804,5 +811,111 @@ public static class Program
             foreach (var r in approx) if (gt.Contains(r.Id)) hits++;
         }
         return hits / (double)(queries * topK);
+    }
+
+    private static void RunV2Benchmarks()
+    {
+        Console.WriteLine("\n[7] Glacier.Vector v2.0.0 Benchmarks (Vamana, Int4, Filtered ANN, Compact, Dual GPU):");
+        var rng = new Random(2026);
+        const int n = 2_000;
+        const int dims = 128;
+        const int topK = 10;
+        const int queryCount = 1_000;
+
+        float[][] data = new float[n][];
+        float[] queries = new float[queryCount * dims];
+        for (int i = 0; i < n; i++)
+        {
+            data[i] = new float[dims];
+            float s = 0f;
+            for (int d = 0; d < dims; d++) { float v = (float)(rng.NextDouble() * 2.0 - 1.0); data[i][d] = v; s += v * v; }
+            float inv = 1.0f / MathF.Sqrt(s);
+            for (int d = 0; d < dims; d++) data[i][d] *= inv;
+        }
+        for (int q = 0; q < queryCount; q++)
+        {
+            float s = 0f;
+            for (int d = 0; d < dims; d++) { float v = (float)(rng.NextDouble() * 2.0 - 1.0); queries[q * dims + d] = v; s += v * v; }
+            float inv = 1.0f / MathF.Sqrt(s);
+            for (int d = 0; d < dims; d++) queries[q * dims + d] *= inv;
+        }
+
+        // 1. VamanaVectorIndex build & zero-alloc search
+        using var vStorage = new InMemoryVectorStorage(dims);
+        for (int i = 0; i < n; i++) vStorage.Append(data[i]);
+        var swBuild = Stopwatch.StartNew();
+        using var vamana = new VamanaVectorIndex(vStorage, maxDegree: 24, buildBeamWidth: 80, alpha: 1.2f, leaveStorageOpen: true);
+        swBuild.Stop();
+
+        var spanBuf = new SearchResult[topK];
+        for (int q = 0; q < 50; q++) vamana.Search(queries.AsSpan(q * dims, dims), spanBuf, beamWidth: 64);
+        var swVamana = Stopwatch.StartNew();
+        for (int q = 0; q < queryCount; q++) vamana.Search(queries.AsSpan(q * dims, dims), spanBuf, beamWidth: 64);
+        swVamana.Stop();
+        Console.WriteLine($"    Vamana (2k x 128D, R=24, L=80): build={swBuild.Elapsed.TotalMilliseconds:F1} ms | search={swVamana.Elapsed.TotalMilliseconds * 1000.0 / queryCount:F1} us/q ({queryCount / swVamana.Elapsed.TotalSeconds:N0} QPS)");
+
+        // 2. Int4QuantizedIndex modes (ScalarAffine, HadamardRotated, BitPlanePopcount)
+        foreach (var mode in new[] { Int4QuantizationMode.ScalarAffine, Int4QuantizationMode.HadamardRotated, Int4QuantizationMode.BitPlanePopcount })
+        {
+            using var int4 = new Int4QuantizedIndex(dims, mode);
+            var swAdd = Stopwatch.StartNew();
+            for (int i = 0; i < n; i++) int4.Add(data[i], $"doc_{i}");
+            swAdd.Stop();
+            for (int q = 0; q < 20; q++) int4.Search(queries.AsSpan(q * dims, dims), spanBuf, oversampleFactor: 1);
+            var swInt4 = Stopwatch.StartNew();
+            for (int q = 0; q < queryCount; q++) int4.Search(queries.AsSpan(q * dims, dims), spanBuf, oversampleFactor: 1);
+            swInt4.Stop();
+            Console.WriteLine($"    Int4 [{mode,-16}]: ingest={swAdd.Elapsed.TotalMilliseconds:F1} ms | search={swInt4.Elapsed.TotalMilliseconds * 1000.0 / queryCount:F1} us/q ({queryCount / swInt4.Elapsed.TotalSeconds:N0} QPS)");
+        }
+
+        // 3. Filtered ANN (2% vs 50% selectivity)
+        var lowMask = new VectorBitmaskFilter(n);
+        var highMask = new VectorBitmaskFilter(n);
+        for (int i = 0; i < n; i++) { if (i % 50 == 0) lowMask.Set(i); if (i % 2 == 0) highMask.Set(i); }
+        using var hStorage = new InMemoryVectorStorage(dims);
+        using var hnsw = new HnswVectorIndex(hStorage, m: 16, efConstruction: 64);
+        for (int i = 0; i < n; i++) hnsw.Add(data[i], $"doc_{i}");
+
+        var swLow = Stopwatch.StartNew();
+        for (int q = 0; q < queryCount; q++) _ = hnsw.SearchFiltered(queries.AsSpan(q * dims, dims), topK, lowMask.Words, efSearch: 64);
+        swLow.Stop();
+        var swHigh = Stopwatch.StartNew();
+        for (int q = 0; q < queryCount; q++) _ = hnsw.SearchFiltered(queries.AsSpan(q * dims, dims), topK, highMask.Words, efSearch: 64);
+        swHigh.Stop();
+        Console.WriteLine($"    HNSW Filtered: 2% sel={swLow.Elapsed.TotalMilliseconds * 1000.0 / queryCount:F1} us/q | 50% sel={swHigh.Elapsed.TotalMilliseconds * 1000.0 / queryCount:F1} us/q");
+
+        // 4. Soft-delete 25% + Zero-downtime Compact()
+        for (int i = 0; i < 500; i++) vamana.Delete(i);
+        var swCompact = Stopwatch.StartNew();
+        vamana.Compact();
+        swCompact.Stop();
+        Console.WriteLine($"    Vamana Compact (25% deleted of 2k): {swCompact.Elapsed.TotalMilliseconds:F1} ms (Active={vamana.ActiveCount})");
+
+        // 5. Heterogeneous GPU Chunk Scan (100k x 1536D cached VRAM)
+        const int gpuN = 100_000;
+        const int gpuD = 1536;
+        float[] gpuDb = new float[gpuN * gpuD];
+        float[] gpuQ = new float[gpuD];
+        float[] gpuScores = new float[gpuN];
+        for (int i = 0; i < gpuD; i++) gpuQ[i] = 0.01f;
+        for (int i = 0; i < gpuDb.Length; i += 97) gpuDb[i] = 0.02f;
+
+        void BenchGpu(GpuTarget target, string name)
+        {
+            // Warmup + populate VRAM cache
+            if (!GpuVectorAccelerator.ScanChunkGpu(gpuQ, gpuDb, gpuScores, gpuN, gpuD, false, target, 99000 + (int)target, 0, 1))
+                return;
+            var swG = Stopwatch.StartNew();
+            const int iters = 10;
+            for (int it = 0; it < iters; it++)
+                GpuVectorAccelerator.ScanChunkGpu(gpuQ, gpuDb, gpuScores, gpuN, gpuD, false, target, 99000 + (int)target, 0, 1);
+            swG.Stop();
+            double avgMs = swG.Elapsed.TotalMilliseconds / iters;
+            Console.WriteLine($"    GPU Scan [{name,-10}] (100k x 1536D cached): {avgMs:F2} ms ({gpuN / (avgMs / 1000.0) / 1_000_000.0:F1} M vec/s)");
+        }
+
+        if (GpuVectorAccelerator.IsNvidiaAvailable) BenchGpu(GpuTarget.Nvidia, "CUDA");
+        if (GpuVectorAccelerator.IsAmdAvailable) BenchGpu(GpuTarget.Amd, GpuVectorAccelerator.IsAmdHipAvailable ? "AMD-HIP" : "AMD-Vk");
+        if (GpuVectorAccelerator.IsVulkanAvailable) BenchGpu(GpuTarget.Vulkan, "Vulkan");
     }
 }

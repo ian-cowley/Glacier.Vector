@@ -1,25 +1,27 @@
 # Glacier.Vector Architecture
 
-`Glacier.Vector` compiles under `.NET 10.0` with `<IsAotCompatible>true</IsAotCompatible>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`, and unsafe pointer blocks for SIMD intrinsics, memory-mapped I/O, and direct CUDA driver P/Invoke (`nvcuda.dll` / `libcuda.so.1`).
+`Glacier.Vector` v2.0.0 compiles under `.NET 10.0` with `<IsAotCompatible>true</IsAotCompatible>`, `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>`, `<EnableAotAnalyzer>true</EnableAotAnalyzer>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`, and unsafe pointer blocks for SIMD intrinsics, memory-mapped I/O, and heterogeneous GPU drivers via `Glacier.Gpu v2.0.0`.
 
 ## Subsystem Overview
 
 1. **Compute Kernels (`DistanceKernels`, `HadamardProjection`, `GpuVectorAccelerator`):**
    - **CPU SIMD:** Dispatches `Vector512`, `Vector256`/FMA, `Vector128`, or scalar/SWAR loops at JIT/AOT runtime using `IsHardwareAccelerated` checks.
-   - **Quantized Integer Paths:** `DotInt8` / `DotInt8Quantized` / `DotUInt4Packed` use `AvxVnni` / `Avx512BW` / `Avx2` (`vpmaddubsw` + `vpmaddwd`) on x86-64 and portable 32-bit SWAR multiplication elsewhere.
+   - **Quantized Integer & Bit-Plane Paths:** `DotInt8` / `DotInt8Quantized` / `DotUInt4Packed` use `Avx512BW` / `Avx2` (`vpmaddubsw` + `vpmaddwd`) on x86-64 and portable 32-bit SWAR multiplication elsewhere. `DotFloatUInt4Asymmetric` unpacks packed 4-bit nibbles in SIMD registers (`UnpackLow`/`UnpackHigh` + `vpmovzxbd`), while `DotBitPlanePopcount4` evaluates 4-bit × 4-bit bit-sliced inner products purely via bitwise `&` and `BitOperations.PopCount`.
    - **Hadamard / RaBitQ Compression:** `HadamardProjection` pads vectors to the next power of two, applies pseudo-random diagonal sign flips (`GenerateSigns`), runs an in-place Fast Walsh-Hadamard Transform (`ApplyFwhtInPlace`), and extracts sign bits into 64-bit `ulong[]` words.
-   - **GPU Compute (`GpuVectorAccelerator`):** Loads PTX kernels directly through `nvcuda.dll` / `libcuda.so.1` with stack-allocated parameter pointers (`stackalloc void*[]`), preallocated `CudaExecutionSlot` pinned host buffers (`MemFreeHost`), and deterministic `ProcessExit` + `TryCudaCleanup` teardown. When no NVIDIA driver is present, GPU entry points return `false` or execute the multi-threaded CPU fallback when `GpuTarget.Auto` is passed.
+   - **Heterogeneous GPU Compute (`GpuVectorAccelerator`):** Built on `Glacier.Gpu v2.0.0` (`PinnedHostBuffer<T>`, `GpuBuffer<T>`, `GpuBufferPool<T>`, `DeviceSync`, `HsacoBundle`). Supports NVIDIA CUDA PTX (`NvidiaSassEngine`), AMD ROCm/HIP (`AmdRdnaEngine` loading the embedded 7-arch Code Object V5 `glacier_vector_kernels.hsaco` including `gfx1150` with Wave32/Wave64-safe `__shfl_down` Split-K kernels), universal Vulkan 1.3 (`VulkanEngine` + embedded workgroup-cooperative SPIR-V shaders in `VulkanVectorShaders`), and concurrent `DualGpu` partitioning, sharing a bounded LRU VRAM cache keyed by `(StorageId, ChunkIndex, GpuDataKind, GpuBackendKind)`.
 
 2. **Storage Backends (`IVectorStorage`, `BinaryVectorStorage`):**
    - `InMemoryVectorStorage` allocates fixed-size vector chunks so growth does not trigger large-object array copies, exposing contiguous chunk spans for batch GPU/SIMD scans and incrementing `Version` on writes.
    - `MmfVectorStorage` maps a persistent binary file into virtual address space (`float*`), grows via `Remap` with rollback on partial failure, maintains a crash-recovery sidecar metadata file, and truncates to exact size on shutdown.
    - `PagedVectorStorage` aligns page size to whole vector boundaries so a vector never straddles two LRU cache pages.
 
-3. **Indexing (`VectorIndex`, `CsvSvdMipsIndex`, `HnswVectorIndex`, `IvfPqIndex`):**
-   - `VectorIndex` coordinates `ReaderWriterLockSlim` synchronization and partitions large exact scans across thread-pool workers (`Parallel Block Pattern`) before merging thread-local bounded heaps.
-   - `CsvSvdMipsIndex` builds a randomized subspace-iteration SVD + MGS2 orthonormal basis (`_vr`), INT8-quantized parallel projections (`_wTildeQ8`, `_wTildeScales`), FP16 orthogonal centroids (`_centroidsF16`), and ceiling-rounded FP16 residual bounds (`Float32ToFloat16Ceil` for `_rhoF16` and `_deltaF16`). At query time, it computes Cauchy-Schwarz upper bounds with AVX-512 intrinsics, selects initial candidates via a 256-bin histogram filter, refines survivors tracked with generation-tagged `[ThreadStatic]` `SearchScratch` buffers, and triggers an exact fallback if needed so `CertifiedExact` remains `100%` exact.
-   - `HnswVectorIndex` replaces per-query `PriorityQueue` heap allocations in `SearchLayer` with bounded struct heaps (`ValueMinHeap`, `ValueMaxHeap`) and `[ThreadStatic]` scratch buffers (`HnswSearchScratch`), delivering 0 bytes allocated per query on `Search(ReadOnlySpan<float>, Span<SearchResult>, int)`.
-   - `IvfPqIndex` partitions space into `CentroidCount` Voronoi clusters via K-Means `L2DistanceSquared` routing, compresses residuals into sub-vector PQ codes (`SubVectorDim = 8` by default, 32x smaller than FP32), and scores queries with precomputed Asymmetric Distance Computation (ADC) lookup tables.
+3. **Indexing, Filtered ANN & Zero-Downtime Compaction:**
+   - `VectorIndex` coordinates `ReaderWriterLockSlim` synchronization, partitions large exact scans across thread-pool workers before merging thread-local bounded heaps, and supports `SearchFiltered`, `Delete`, and shadow-rebuild `Compact()`.
+   - `CsvSvdMipsIndex` builds a randomized subspace-iteration SVD + MGS2 orthonormal basis (`_vr`), INT8-quantized parallel projections (`_wTildeQ8`, `_wTildeScales`), FP16 orthogonal centroids (`_centroidsF16`), and ceiling-rounded FP16 residual bounds (`Float32ToFloat16Ceil`) to certify `100%` exact top-k MIPS recall.
+   - `HnswVectorIndex` uses contiguous flat adjacency arrays, generation-tagged `[ThreadStatic]` scratch (`HnswSearchScratch`), and struct heaps (`ValueMinHeap`, `ValueMaxHeap`) for `0 B/query` traversal, plus connectivity-preserving tombstone/filtered routing and shadow-rebuild `Compact()`.
+   - `VamanaVectorIndex` implements DiskANN-style single-layer graph search rooted at the dataset medoid, two-pass `RobustPrune` ($\alpha$-RNG diversity), adaptive filtered beam search, and shadow-rebuild `Compact()`.
+   - `IvfPqIndex` partitions space into `CentroidCount` Voronoi clusters via K-Means or Meta `e-means` (`TrainEMeans`), compresses residuals into sub-vector PQ codes, and supports soft-delete and adaptive `nprobe` `SearchFiltered`.
+   - `Int4QuantizedIndex` stores 8x-compressed 4-bit codes (`ScalarAffine`, `HadamardRotated`, or `BitPlanePopcount`) with optional FP32 re-ranking, filtered search, soft-delete, and `Compact()`.
 
 4. **MCP Server Host (`Glacier.Vector.Host`):**
-   - `McpServer` implements JSON-RPC 2.0 over stdio using `Utf8JsonWriter` and `JsonDocument` with zero reflection-based JSON serialization, protected by `ReaderWriterLockSlim` state access and `GLACIER_VECTOR_MCP_LOG` diagnostic gating.
+   - `McpServer` implements JSON-RPC 2.0 over stdio (`serverInfo.version == "2.0.0"`) using `Utf8JsonWriter` and `JsonDocument` with source-generated `VectorMcpJsonContext` and zero reflection.

@@ -19,33 +19,39 @@ public class GpuHardeningTests
 {
     [Fact]
     [Trait("Hardware", "Gpu")]
-    public void GpuTarget_AmdAndDualGpu_ThrowNotSupportedException_AcrossAllApis()
+    public void GpuTarget_AmdVulkanAndDualGpu_ExecuteWithoutNotSupportedException_AcrossAllApis()
     {
-        Assert.False(GpuVectorAccelerator.IsAmdAvailable);
-
         float[] q = new float[16];
         float[] db = new float[64];
         float[] scores = new float[4];
         sbyte[] iq = new sbyte[16];
         sbyte[] idb = new sbyte[64];
+        for (int i = 0; i < 16; i++) { q[i] = 0.25f; iq[i] = 2; }
+        for (int i = 0; i < 64; i++) { db[i] = 0.5f; idb[i] = 3; }
 
-        foreach (var unsupported in new[] { GpuTarget.Amd, GpuTarget.DualGpu })
+        foreach (var target in new[] { GpuTarget.Amd, GpuTarget.Vulkan, GpuTarget.DualGpu })
         {
-            Assert.Throws<NotSupportedException>(() =>
-                GpuVectorAccelerator.ScanChunkGpu(q, db, scores, 4, 16, false, unsupported));
+            bool scanOk = GpuVectorAccelerator.ScanChunkGpu(q, db, scores, 4, 16, false, target);
+            if (target == GpuTarget.Amd && GpuVectorAccelerator.IsAmdAvailable) Assert.True(scanOk);
+            if (target == GpuTarget.Vulkan && GpuVectorAccelerator.IsVulkanAvailable) Assert.True(scanOk);
+            if (target == GpuTarget.DualGpu && (GpuVectorAccelerator.IsNvidiaAvailable || GpuVectorAccelerator.IsAmdAvailable)) Assert.True(scanOk);
 
-            Assert.Throws<NotSupportedException>(() =>
-                GpuVectorAccelerator.ScanChunkInt8Gpu(iq, 1f, idb, 1f, scores, 4, 16, unsupported));
+            bool int8Ok = GpuVectorAccelerator.ScanChunkInt8Gpu(iq, 0.5f, idb, 0.5f, scores, 4, 16, target);
+            if (target == GpuTarget.Amd && GpuVectorAccelerator.IsAmdAvailable) Assert.True(int8Ok);
+            if (target == GpuTarget.Vulkan && GpuVectorAccelerator.IsVulkanAvailable) Assert.True(int8Ok);
 
-            Assert.Throws<NotSupportedException>(() =>
-                GpuVectorAccelerator.BatchScanGpu(db, q, scores, 4, 16, 1, unsupported));
+            bool batchOk = GpuVectorAccelerator.BatchScanGpu(db, q, scores, 4, 16, 1, target);
+            if (target == GpuTarget.Amd && GpuVectorAccelerator.IsAmdAvailable) Assert.True(batchOk);
+            if (target == GpuTarget.Vulkan && GpuVectorAccelerator.IsVulkanAvailable) Assert.True(batchOk);
 
             using var storage = new InMemoryVectorStorage(16);
             using var index = new VectorIndex(storage);
             index.Add(q, "doc");
 
-            Assert.Throws<NotSupportedException>(() => index.Search(q, 1, unsupported));
-            Assert.Throws<NotSupportedException>(() => index.BatchSearch(q, 1, 1, unsupported));
+            var sRes = index.Search(q, 1, target);
+            Assert.Single(sRes);
+            var bRes = index.BatchSearch(q, 1, 1, target);
+            Assert.Single(bRes);
         }
     }
 

@@ -6,17 +6,19 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>preview</LangVersion>
     <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
 
     <!-- NuGet Packaging Properties -->
-    <Version>1.5.0</Version>
-    <PackageReleaseNotes>v1.5.0: Added Meta e-means clusterer (EMeansClusterer, IvfPqIndex.TrainEMeans, streaming IVectorStorage training) and fixed CsvSvdMipsIndex zero-centroid collapse.</PackageReleaseNotes>
+    <Version>2.0.0</Version>
+    <PackageReleaseNotes>v2.0.0: Aligned Glacier.Gpu 2.0.0 across CUDA, AMD ROCm/HIP (gfx1150 COv5 HSACO), Vulkan compute, and DualGpu via PinnedHostBuffer&lt;T&gt;, GpuBufferPool&lt;T&gt;, and DeviceSync; added VamanaVectorIndex (DiskANN + RobustPrune), Int4QuantizedIndex (SIMD + bit-plane PopCount), filtered ANN search, and online soft-delete with zero-downtime Compact().</PackageReleaseNotes>
     <PackageId>Glacier.Vector</PackageId>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier</Company>
-    <Description>High-performance, Native AOT-compatible SIMD &amp; CUDA-accelerated vector search engine (Flat, HNSW, IVF-PQ) and MCP server for .NET 10.</Description>
+    <Description>High-performance, Native AOT-compatible SIMD &amp; heterogeneous GPU-accelerated (CUDA, AMD ROCm/HIP, Vulkan) vector search engine (Flat, HNSW, Vamana/DiskANN, IVF-PQ, INT4/RaBitQ, CSV-SVD) and MCP server for .NET 10.</Description>
     <PackageTags>vector-search embeddings simd hnsw ivf-pq cuda aot dotnet csharp high-performance semantic-search mcp</PackageTags>
     <RepositoryUrl>https://github.com/ian-cowley/Glacier.Vector</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -25,6 +27,7 @@
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <EmbeddedResource Include="Kernels\glacier_vector_kernels.hsaco" />
   </ItemGroup>
 
   <PropertyGroup Condition="Exists('../../../Glacier.Gpu/src/Glacier.Gpu/Glacier.Gpu.csproj') and '$(UseLocalProjectReferences)' != 'false'">

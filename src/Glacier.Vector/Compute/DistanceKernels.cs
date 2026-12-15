@@ -1342,4 +1342,324 @@ public static class DistanceKernels
 
         return (float)result;
     }
+
+    /// <summary>
+    /// Quantizes an FP32 vector into affine 4-bit unsigned nibbles (<c>0..15</c>, 2 nibbles/byte)
+    /// returning the per-vector <paramref name="scale"/> and <paramref name="minValue"/> such that
+    /// <c>x_hat[i] = minValue + scale * q[i]</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void PackUInt4Affine(
+        ReadOnlySpan<float> source,
+        Span<byte> destination,
+        out float scale,
+        out float minValue)
+    {
+        int dims = source.Length;
+        int packedLen = (dims + 1) >> 1;
+        if (destination.Length < packedLen)
+            throw new ArgumentException($"Destination length ({destination.Length}) must be at least {packedLen}.", nameof(destination));
+
+        if (dims == 0)
+        {
+            scale = 0f;
+            minValue = 0f;
+            return;
+        }
+
+        float min = float.PositiveInfinity;
+        float max = float.NegativeInfinity;
+        for (int i = 0; i < dims; i++)
+        {
+            float v = source[i];
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+
+        minValue = min;
+        float range = max - min;
+        if (range <= 1e-12f || !float.IsFinite(range))
+        {
+            scale = 0f;
+            destination.Slice(0, packedLen).Clear();
+            return;
+        }
+
+        scale = range / 15.0f;
+        float invScale = 15.0f / range;
+        int fullBytes = dims >> 1;
+
+        for (int b = 0; b < fullBytes; b++)
+        {
+            int idx = b << 1;
+            int q0 = Math.Clamp((int)MathF.Round((source[idx] - min) * invScale), 0, 15);
+            int q1 = Math.Clamp((int)MathF.Round((source[idx + 1] - min) * invScale), 0, 15);
+            destination[b] = (byte)(q0 | (q1 << 4));
+        }
+
+        if ((dims & 1) != 0)
+        {
+            int qLast = Math.Clamp((int)MathF.Round((source[dims - 1] - min) * invScale), 0, 15);
+            destination[fullBytes] = (byte)qLast;
+        }
+    }
+
+    /// <summary>
+    /// Computes the asymmetric dot product between an FP32 query vector and a 4-bit affine-quantized
+    /// packed vector (<c>sum(query[i] * (minValue + scale * q[i]))</c>) using AVX-512F / AVX2 SIMD or scalar tail.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static unsafe float DotFloatUInt4Asymmetric(
+        ReadOnlySpan<float> query,
+        ReadOnlySpan<byte> packedNibbles,
+        float scale,
+        float minValue,
+        int dimensions)
+    {
+        if (dimensions < 0)
+            throw new ArgumentOutOfRangeException(nameof(dimensions), dimensions, "Dimensions must be non-negative.");
+        if (dimensions == 0) return 0f;
+        if (query.Length < dimensions)
+            throw new ArgumentException($"Query length ({query.Length}) must be at least {dimensions}.", nameof(query));
+
+        int requiredBytes = (dimensions + 1) >> 1;
+        if (packedNibbles.Length < requiredBytes)
+            throw new ArgumentException($"Packed nibbles length ({packedNibbles.Length}) must be at least {requiredBytes}.", nameof(packedNibbles));
+
+        int fullBytes = dimensions >> 1;
+        float dotQ = 0f;
+        float sumQ = 0f;
+
+        fixed (float* pQ = query)
+        fixed (byte* pP = packedNibbles)
+        {
+            int byteIdx = 0;
+            int dimIdx = 0;
+
+            if (Avx512F.IsSupported && fullBytes >= 16)
+            {
+                var mask0F = Vector128.Create((byte)0x0F);
+                var accDot0 = Vector512<float>.Zero;
+                var accDot1 = Vector512<float>.Zero;
+                var accQ0 = Vector512<float>.Zero;
+                var accQ1 = Vector512<float>.Zero;
+
+                for (; byteIdx <= fullBytes - 16; byteIdx += 16, dimIdx += 32)
+                {
+                    var vBytes = Vector128.Load(pP + byteIdx);
+                    var lo = Sse2.And(vBytes, mask0F);
+                    var hi = Sse2.And(Sse2.ShiftRightLogical(vBytes.AsUInt16(), 4).AsByte(), mask0F);
+
+                    var inter0 = Sse2.UnpackLow(lo, hi);
+                    var inter1 = Sse2.UnpackHigh(lo, hi);
+
+                    var vf0 = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(inter0));
+                    var vf1 = Avx512F.ConvertToVector512Single(Avx512F.ConvertToVector512Int32(inter1));
+
+                    var qv0 = Vector512.Load(pQ + dimIdx);
+                    var qv1 = Vector512.Load(pQ + dimIdx + 16);
+
+                    accDot0 = Avx512F.FusedMultiplyAdd(qv0, vf0, accDot0);
+                    accDot1 = Avx512F.FusedMultiplyAdd(qv1, vf1, accDot1);
+                    accQ0 = Avx512F.Add(accQ0, qv0);
+                    accQ1 = Avx512F.Add(accQ1, qv1);
+                }
+
+                dotQ += Vector512.Sum(Avx512F.Add(accDot0, accDot1));
+                sumQ += Vector512.Sum(Avx512F.Add(accQ0, accQ1));
+            }
+            else if (Avx2.IsSupported && fullBytes >= 8)
+            {
+                var mask0F = Vector128.Create((byte)0x0F);
+                var accDot0 = Vector256<float>.Zero;
+                var accDot1 = Vector256<float>.Zero;
+                var accQ0 = Vector256<float>.Zero;
+                var accQ1 = Vector256<float>.Zero;
+
+                for (; byteIdx <= fullBytes - 8; byteIdx += 8, dimIdx += 16)
+                {
+                    var vBytes = Vector128.CreateScalarUnsafe(*(ulong*)(pP + byteIdx)).AsByte();
+                    var lo = Sse2.And(vBytes, mask0F);
+                    var hi = Sse2.And(Sse2.ShiftRightLogical(vBytes.AsUInt16(), 4).AsByte(), mask0F);
+                    var interleaved = Sse2.UnpackLow(lo, hi);
+
+                    var vf0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(interleaved));
+                    var vf1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(interleaved, 8)));
+
+                    var qv0 = Vector256.Load(pQ + dimIdx);
+                    var qv1 = Vector256.Load(pQ + dimIdx + 8);
+
+                    if (Fma.IsSupported)
+                    {
+                        accDot0 = Fma.MultiplyAdd(qv0, vf0, accDot0);
+                        accDot1 = Fma.MultiplyAdd(qv1, vf1, accDot1);
+                    }
+                    else
+                    {
+                        accDot0 = Avx.Add(accDot0, Avx.Multiply(qv0, vf0));
+                        accDot1 = Avx.Add(accDot1, Avx.Multiply(qv1, vf1));
+                    }
+
+                    accQ0 = Avx.Add(accQ0, qv0);
+                    accQ1 = Avx.Add(accQ1, qv1);
+                }
+
+                dotQ += Vector256.Sum(Avx.Add(accDot0, accDot1));
+                sumQ += Vector256.Sum(Avx.Add(accQ0, accQ1));
+            }
+
+            for (; byteIdx < fullBytes; byteIdx++, dimIdx += 2)
+            {
+                byte b = pP[byteIdx];
+                float q0 = pQ[dimIdx];
+                float q1 = pQ[dimIdx + 1];
+                sumQ += q0 + q1;
+                dotQ += q0 * (b & 0x0F) + q1 * (b >> 4);
+            }
+
+            if ((dimensions & 1) != 0)
+            {
+                float qLast = pQ[dimensions - 1];
+                sumQ += qLast;
+                dotQ += qLast * (pP[fullBytes] & 0x0F);
+            }
+        }
+
+        return minValue * sumQ + scale * dotQ;
+    }
+
+    /// <summary>
+    /// Decomposes a packed 4-bit unsigned nibble vector (<paramref name="packedNibbles"/>) into four bit-sliced
+    /// <see cref="ulong"/> planes (<c>plane0..plane3</c>) for hardware <c>PopCount</c> asymmetric distance scoring.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void PackUInt4BitPlanes(
+        ReadOnlySpan<byte> packedNibbles,
+        Span<ulong> plane0,
+        Span<ulong> plane1,
+        Span<ulong> plane2,
+        Span<ulong> plane3,
+        int dimensions)
+    {
+        if (dimensions < 0)
+            throw new ArgumentOutOfRangeException(nameof(dimensions), dimensions, "Dimensions must be non-negative.");
+        if (dimensions == 0) return;
+
+        int words = (dimensions + 63) >> 6;
+        if (plane0.Length < words || plane1.Length < words || plane2.Length < words || plane3.Length < words)
+            throw new ArgumentException($"Bit-plane spans must contain at least {words} ulong words.");
+
+        plane0.Slice(0, words).Clear();
+        plane1.Slice(0, words).Clear();
+        plane2.Slice(0, words).Clear();
+        plane3.Slice(0, words).Clear();
+
+        int fullBytes = dimensions >> 1;
+        for (int b = 0; b < fullBytes; b++)
+        {
+            byte packed = packedNibbles[b];
+            int idx0 = b << 1;
+            int idx1 = idx0 + 1;
+            int w0 = idx0 >> 6;
+            int bit0 = idx0 & 63;
+            int w1 = idx1 >> 6;
+            int bit1 = idx1 & 63;
+
+            int q0 = packed & 0x0F;
+            int q1 = packed >> 4;
+
+            if ((q0 & 1) != 0) plane0[w0] |= 1UL << bit0;
+            if ((q0 & 2) != 0) plane1[w0] |= 1UL << bit0;
+            if ((q0 & 4) != 0) plane2[w0] |= 1UL << bit0;
+            if ((q0 & 8) != 0) plane3[w0] |= 1UL << bit0;
+
+            if ((q1 & 1) != 0) plane0[w1] |= 1UL << bit1;
+            if ((q1 & 2) != 0) plane1[w1] |= 1UL << bit1;
+            if ((q1 & 4) != 0) plane2[w1] |= 1UL << bit1;
+            if ((q1 & 8) != 0) plane3[w1] |= 1UL << bit1;
+        }
+
+        if ((dimensions & 1) != 0)
+        {
+            int idx = dimensions - 1;
+            int w = idx >> 6;
+            int bit = idx & 63;
+            int q = packedNibbles[fullBytes] & 0x0F;
+            if ((q & 1) != 0) plane0[w] |= 1UL << bit;
+            if ((q & 2) != 0) plane1[w] |= 1UL << bit;
+            if ((q & 4) != 0) plane2[w] |= 1UL << bit;
+            if ((q & 8) != 0) plane3[w] |= 1UL << bit;
+        }
+    }
+
+    /// <summary>
+    /// Computes the exact 4-bit integer dot product between two bit-sliced vectors purely via bitwise AND
+    /// and hardware <see cref="System.Numerics.BitOperations.PopCount(ulong)"/>:
+    /// <c>Sum_{a=0..3, b=0..3} (1 &lt;&lt; (a + b)) * PopCount(qPlane[a] &amp; dbPlane[b])</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static int DotBitPlanePopcount4(
+        ReadOnlySpan<ulong> q0, ReadOnlySpan<ulong> q1, ReadOnlySpan<ulong> q2, ReadOnlySpan<ulong> q3,
+        ReadOnlySpan<ulong> d0, ReadOnlySpan<ulong> d1, ReadOnlySpan<ulong> d2, ReadOnlySpan<ulong> d3,
+        int words)
+    {
+        if (words <= 0) return 0;
+
+        int c00 = 0, c01 = 0, c02 = 0, c03 = 0;
+        int c10 = 0, c11 = 0, c12 = 0, c13 = 0;
+        int c20 = 0, c21 = 0, c22 = 0, c23 = 0;
+        int c30 = 0, c31 = 0, c32 = 0, c33 = 0;
+
+        for (int w = 0; w < words; w++)
+        {
+            ulong qa = q0[w], qb = q1[w], qc = q2[w], qd = q3[w];
+            ulong da = d0[w], db = d1[w], dc = d2[w], dd = d3[w];
+
+            c00 += System.Numerics.BitOperations.PopCount(qa & da);
+            c01 += System.Numerics.BitOperations.PopCount(qa & db);
+            c02 += System.Numerics.BitOperations.PopCount(qa & dc);
+            c03 += System.Numerics.BitOperations.PopCount(qa & dd);
+
+            c10 += System.Numerics.BitOperations.PopCount(qb & da);
+            c11 += System.Numerics.BitOperations.PopCount(qb & db);
+            c12 += System.Numerics.BitOperations.PopCount(qb & dc);
+            c13 += System.Numerics.BitOperations.PopCount(qb & dd);
+
+            c20 += System.Numerics.BitOperations.PopCount(qc & da);
+            c21 += System.Numerics.BitOperations.PopCount(qc & db);
+            c22 += System.Numerics.BitOperations.PopCount(qc & dc);
+            c23 += System.Numerics.BitOperations.PopCount(qc & dd);
+
+            c30 += System.Numerics.BitOperations.PopCount(qd & da);
+            c31 += System.Numerics.BitOperations.PopCount(qd & db);
+            c32 += System.Numerics.BitOperations.PopCount(qd & dc);
+            c33 += System.Numerics.BitOperations.PopCount(qd & dd);
+        }
+
+        return c00
+             + ((c01 + c10) << 1)
+             + ((c02 + c11 + c20) << 2)
+             + ((c03 + c12 + c21 + c30) << 3)
+             + ((c13 + c22 + c31) << 4)
+             + ((c23 + c32) << 5)
+             + (c33 << 6);
+    }
+
+    /// <summary>
+    /// Computes the horizontal integer sum of a 4-bit bit-sliced vector via <c>PopCount</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int SumBitPlane4(
+        ReadOnlySpan<ulong> p0, ReadOnlySpan<ulong> p1, ReadOnlySpan<ulong> p2, ReadOnlySpan<ulong> p3, int words)
+    {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (int w = 0; w < words; w++)
+        {
+            s0 += System.Numerics.BitOperations.PopCount(p0[w]);
+            s1 += System.Numerics.BitOperations.PopCount(p1[w]);
+            s2 += System.Numerics.BitOperations.PopCount(p2[w]);
+            s3 += System.Numerics.BitOperations.PopCount(p3[w]);
+        }
+        return s0 + (s1 << 1) + (s2 << 2) + (s3 << 3);
+    }
 }

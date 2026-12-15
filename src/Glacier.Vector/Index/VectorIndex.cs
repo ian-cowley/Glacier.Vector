@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,19 +40,23 @@ namespace Glacier.Vector.Index
     /// </summary>
     public class VectorIndex : IDisposable
     {
-        private readonly IVectorStorage _storage;
-        private readonly InMemoryVectorStorage? _inMemoryStorage;
-        private readonly MmfVectorStorage? _mmfStorage;
-        private readonly bool _isZeroCopyStorage;
-        private readonly BinaryVectorStorage _binaryStorage;
+        private IVectorStorage _storage;
+        private InMemoryVectorStorage? _inMemoryStorage;
+        private MmfVectorStorage? _mmfStorage;
+        private bool _isZeroCopyStorage;
+        private BinaryVectorStorage _binaryStorage;
         private readonly bool _leaveStorageOpen;
-        private readonly List<string> _metadata;
+        private List<string> _metadata;
+        private TombstoneSet _tombstones;
+        private long _version = 1;
         private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.SupportsRecursion);
         private bool _disposed;
         private int _disposeFlag;
 
         public int Dimensions => _storage.Dimensions;
         public int Count => _storage.Count;
+        public int DeletedCount => _tombstones.DeletedCount;
+        public int ActiveCount => Math.Max(0, _storage.Count - _tombstones.DeletedCount);
 
         public VectorIndex(IVectorStorage storage)
             : this(storage, leaveStorageOpen: false)
@@ -67,6 +72,7 @@ namespace Glacier.Vector.Index
             _leaveStorageOpen = leaveStorageOpen;
             _binaryStorage = new BinaryVectorStorage(storage.Dimensions, Math.Max(16, storage.Count));
             _metadata = new List<string>(storage.Count);
+            _tombstones = new TombstoneSet(Math.Max(16, storage.Count));
             if (storage.Count > 0)
             {
                 float[]? scratch = _isZeroCopyStorage ? null : ArrayPool<float>.Shared.Rent(storage.Dimensions);
@@ -148,10 +154,49 @@ namespace Glacier.Vector.Index
                 _storage.Append(vector);
                 _binaryStorage.Append(vector);
                 _metadata.Add(metadata ?? string.Empty);
+                _tombstones.EnsureCapacity(_storage.Count);
+                _version++;
             }
             finally
             {
                 _rwLock.ExitWriteLock();
+            }
+        }
+
+        /// <summary>
+        /// Marks <paramref name="id"/> as soft-deleted so it is excluded from all future searches until <see cref="Compact"/> runs.
+        /// </summary>
+        public bool Delete(int id)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            EnterWriteLockSafe();
+            try
+            {
+                bool marked = _tombstones.MarkDeleted(id, _storage.Count);
+                if (marked) _version++;
+                return marked;
+            }
+            finally
+            {
+                _rwLock.ExitWriteLock();
+            }
+        }
+
+        /// <summary>
+        /// Returns true if <paramref name="id"/> has been soft-deleted.
+        /// </summary>
+        public bool IsDeleted(int id)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            EnterReadLockSafe();
+            try
+            {
+                if ((uint)id >= (uint)_storage.Count) return false;
+                return _tombstones.IsDeleted(id);
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
             }
         }
 
@@ -183,8 +228,6 @@ namespace Glacier.Vector.Index
             int maxDegreeOfParallelism = 0)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-            if (target is GpuTarget.Amd or GpuTarget.DualGpu)
-                throw new NotSupportedException($"GPU target '{target}' is not supported. Use GpuTarget.Auto, GpuTarget.Nvidia, or GpuTarget.Cpu.");
 
             if (query.Length != Dimensions)
                 throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
@@ -215,6 +258,7 @@ namespace Glacier.Vector.Index
                 long storageId = _storage.StorageId;
                 long storageVersion = _storage.Version;
                 var globalQueue = new PriorityQueue<int, float>(topK + 1);
+                bool checkDeleted = _tombstones.HasAnyDeleted;
 
                 int baseVectorIndex = 0;
                 for (int c = 0; c < chunkCount; c++)
@@ -245,8 +289,9 @@ namespace Glacier.Vector.Index
                         float minQueueScore = float.MinValue;
                         for (int i = 0; i < chunkVectors; i++)
                         {
-                            float score = scores[i];
                             int globalId = baseVectorIndex + i;
+                            if (checkDeleted && _tombstones.IsDeleted(globalId)) continue;
+                            float score = scores[i];
 
                             if (globalQueue.Count < topK || score > minQueueScore)
                             {
@@ -294,8 +339,6 @@ namespace Glacier.Vector.Index
             GpuTarget target = GpuTarget.Auto)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-            if (target is GpuTarget.Amd or GpuTarget.DualGpu)
-                throw new NotSupportedException($"GPU target '{target}' is not supported. Use GpuTarget.Auto, GpuTarget.Nvidia, or GpuTarget.Cpu.");
 
             if (batchSize <= 0 || topK <= 0)
                 return Array.Empty<SearchResult[]>();
@@ -312,6 +355,7 @@ namespace Glacier.Vector.Index
                 if (totalCount == 0)
                     return Array.Empty<SearchResult[]>();
 
+                bool checkDeleted = _tombstones.HasAnyDeleted;
                 long matrixLenLong = (long)totalCount * batchSize;
                 if (target != GpuTarget.Cpu && totalCount >= 1024 && _storage.ChunkCount == 1 && matrixLenLong <= Array.MaxLength && GpuVectorAccelerator.IsGpuAvailable)
                 {
@@ -332,7 +376,7 @@ namespace Glacier.Vector.Index
                                 totalCount,
                                 Dimensions,
                                 batchSize,
-                                target: target == GpuTarget.Auto ? GpuTarget.Nvidia : target,
+                                target: target,
                                 storageId: _storage.StorageId,
                                 storageVersion: _storage.Version))
                             {
@@ -345,6 +389,7 @@ namespace Glacier.Vector.Index
                                     float minScore = float.MinValue;
                                     for (int i = 0; i < totalCount; i++)
                                     {
+                                        if (checkDeleted && _tombstones.IsDeleted(i)) continue;
                                         float score = pooledScoreMatrix[(long)i * batchSize + b];
                                         if (queue.Count < topK || score > minScore)
                                         {
@@ -485,6 +530,8 @@ namespace Glacier.Vector.Index
         private struct MmfScanState
         {
             public unsafe float* QueryPtr;
+            public unsafe ulong* TombstoneBits;
+            public int TombstoneWords;
             public int Dims;
             public int Start;
             public int End;
@@ -500,9 +547,17 @@ namespace Glacier.Vector.Index
             int limit = Math.Min(s.End, totalCount);
             int dims = s.Dims;
             int topK = s.TopK;
+            ulong* tombBits = s.TombstoneBits;
+            int tombWords = s.TombstoneWords;
 
             for (int i = s.Start; i < limit; i++)
             {
+                if (tombBits != null)
+                {
+                    int w = i >> 6;
+                    if (w < tombWords && (tombBits[w] & (1UL << (i & 63))) != 0UL) continue;
+                }
+
                 float score = DistanceKernels.DotProduct(querySpan, new ReadOnlySpan<float>(pBase + (nint)i * dims, dims));
                 if (s.Queue.Count < topK)
                 {
@@ -528,6 +583,7 @@ namespace Glacier.Vector.Index
             var localQueue = new ValueMinHeap(heapBuf);
             float localMinScore = float.MinValue;
             float[]? scratch = null;
+            bool checkDeleted = _tombstones.HasAnyDeleted;
 
             try
             {
@@ -543,6 +599,7 @@ namespace Glacier.Vector.Index
                         var qSpan = new ReadOnlySpan<float>(pQuery, dims);
                         for (int i = start; i < end; i++)
                         {
+                            if (checkDeleted && _tombstones.IsDeleted(i)) continue;
                             float score = DistanceKernels.DotProduct(qSpan, new ReadOnlySpan<float>(pChunk + (nint)i * dims, dims));
                             if (localQueue.Count < topK)
                             {
@@ -563,11 +620,15 @@ namespace Glacier.Vector.Index
                 }
                 else if (_mmfStorage != null)
                 {
+                    ulong[]? tombSnap = checkDeleted ? _tombstones.SnapshotBits(end) : null;
                     fixed (float* pQuery = querySpan)
+                    fixed (ulong* pTomb = tombSnap)
                     {
                         var state = new MmfScanState
                         {
                             QueryPtr = pQuery,
+                            TombstoneBits = checkDeleted ? pTomb : null,
+                            TombstoneWords = tombSnap?.Length ?? 0,
                             Dims = dims,
                             Start = start,
                             End = end,
@@ -585,6 +646,7 @@ namespace Glacier.Vector.Index
                     Span<float> scratchSpan = scratch != null ? scratch.AsSpan(0, dims) : default;
                     for (int i = start; i < end; i++)
                     {
+                        if (checkDeleted && _tombstones.IsDeleted(i)) continue;
                         ReadOnlySpan<float> dbVector;
                         if (_isZeroCopyStorage)
                         {
@@ -677,6 +739,7 @@ namespace Glacier.Vector.Index
                     float currentMaxDist = float.MaxValue;
                     ulong[] binData = _binaryStorage.GetBackingArrayUnsafe(out int binCount);
                     int scanTotal = Math.Min(total, binCount);
+                    bool checkDeleted = _tombstones.HasAnyDeleted;
 
                     unsafe
                     {
@@ -684,6 +747,7 @@ namespace Glacier.Vector.Index
                         {
                             for (int i = 0; i < scanTotal; i++)
                             {
+                                if (checkDeleted && _tombstones.IsDeleted(i)) continue;
                                 int dist = DistanceKernels.HammingDistance(qBin, new ReadOnlySpan<ulong>(pBin + (nint)i * words, words));
                                 if (candidateQueue.Count < numCandidates)
                                 {
@@ -793,7 +857,7 @@ namespace Glacier.Vector.Index
                 }
                 finally
                 {
-                    ArrayPool<(int Id, float Dist)>.Shared.Return(candHeapBuf);
+                ArrayPool<(int Id, float Dist)>.Shared.Return(candHeapBuf);
                     ArrayPool<(int Id, float Dist)>.Shared.Return(exactHeapBuf);
                     ArrayPool<int>.Shared.Return(candidateIds);
                     if (rentedQBin != null) ArrayPool<ulong>.Shared.Return(rentedQBin);
@@ -803,6 +867,310 @@ namespace Glacier.Vector.Index
             finally
             {
                 _rwLock.ExitReadLock();
+            }
+        }
+
+        /// <summary>
+        /// Performs exact filtered vector search over the precomputed <paramref name="allowedBitmask"/>,
+        /// iterating set bits via hardware <c>TrailingZeroCount</c> and skipping soft-deleted tombstones.
+        /// </summary>
+        public SearchResult[] SearchFiltered(
+            ReadOnlySpan<float> query,
+            int topK,
+            ReadOnlySpan<ulong> allowedBitmask)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            if (query.Length != Dimensions)
+                throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+            if (topK <= 0 || allowedBitmask.IsEmpty) return Array.Empty<SearchResult>();
+
+            EnterReadLockSafe();
+            try
+            {
+                int total = _storage.Count;
+                if (total == 0) return Array.Empty<SearchResult>();
+
+                var heapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(topK + 1);
+                var queue = new ValueMinHeap(heapBuf);
+                float[]? scratch = _isZeroCopyStorage ? null : ArrayPool<float>.Shared.Rent(Dimensions);
+                float minScore = float.MinValue;
+                bool checkDeleted = _tombstones.HasAnyDeleted;
+                int metaCount = _metadata.Count;
+
+                try
+                {
+                    int maxWords = Math.Min(allowedBitmask.Length, (total + 63) >> 6);
+                    Span<float> vecBuf = scratch != null ? scratch.AsSpan(0, Dimensions) : default;
+
+                    for (int w = 0; w < maxWords; w++)
+                    {
+                        ulong word = allowedBitmask[w];
+                        int baseId = w << 6;
+                        while (word != 0UL)
+                        {
+                            int bit = BitOperations.TrailingZeroCount(word);
+                            word &= word - 1UL;
+                            int id = baseId + bit;
+                            if (id >= total) break;
+                            if (checkDeleted && _tombstones.IsDeleted(id)) continue;
+
+                            ReadOnlySpan<float> docVec;
+                            if (_isZeroCopyStorage)
+                            {
+                                docVec = _storage.GetVector(id);
+                            }
+                            else
+                            {
+                                _storage.ReadVector(id, vecBuf);
+                                docVec = vecBuf;
+                            }
+
+                            float score = DistanceKernels.DotProduct(query, docVec);
+                            if (queue.Count < topK)
+                            {
+                                queue.Enqueue(id, score);
+                                if (queue.Count == topK) queue.Peek(out _, out minScore);
+                            }
+                            else if (score > minScore)
+                            {
+                                queue.TryDequeue(out _, out _);
+                                queue.Enqueue(id, score);
+                                queue.Peek(out _, out minScore);
+                            }
+                        }
+                    }
+
+                    var results = new SearchResult[queue.Count];
+                    for (int i = results.Length - 1; i >= 0; i--)
+                    {
+                        queue.TryDequeue(out int id, out float score);
+                        string meta = id < metaCount ? _metadata[id] : string.Empty;
+                        results[i] = new SearchResult(id, score, meta);
+                    }
+                    return results;
+                }
+                finally
+                {
+                    ArrayPool<(int Id, float Dist)>.Shared.Return(heapBuf);
+                    if (scratch != null) ArrayPool<float>.Shared.Return(scratch);
+                }
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
+            }
+        }
+
+        /// <summary>
+        /// Performs exact filtered vector search evaluating <paramref name="predicate"/> over each active vector's ID and metadata.
+        /// </summary>
+        public SearchResult[] SearchFiltered(
+            ReadOnlySpan<float> query,
+            int topK,
+            VectorFilterPredicate predicate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+            ArgumentNullException.ThrowIfNull(predicate);
+            if (query.Length != Dimensions)
+                throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+            if (topK <= 0) return Array.Empty<SearchResult>();
+
+            EnterReadLockSafe();
+            try
+            {
+                int total = _storage.Count;
+                if (total == 0) return Array.Empty<SearchResult>();
+
+                var heapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(topK + 1);
+                var queue = new ValueMinHeap(heapBuf);
+                float[]? scratch = _isZeroCopyStorage ? null : ArrayPool<float>.Shared.Rent(Dimensions);
+                float minScore = float.MinValue;
+                bool checkDeleted = _tombstones.HasAnyDeleted;
+                int metaCount = _metadata.Count;
+
+                try
+                {
+                    Span<float> vecBuf = scratch != null ? scratch.AsSpan(0, Dimensions) : default;
+                    for (int id = 0; id < total; id++)
+                    {
+                        if (checkDeleted && _tombstones.IsDeleted(id)) continue;
+                        string meta = id < metaCount ? _metadata[id] : string.Empty;
+                        if (!predicate(id, meta)) continue;
+
+                        ReadOnlySpan<float> docVec;
+                        if (_isZeroCopyStorage)
+                        {
+                            docVec = _storage.GetVector(id);
+                        }
+                        else
+                        {
+                            _storage.ReadVector(id, vecBuf);
+                            docVec = vecBuf;
+                        }
+
+                        float score = DistanceKernels.DotProduct(query, docVec);
+                        if (queue.Count < topK)
+                        {
+                            queue.Enqueue(id, score);
+                            if (queue.Count == topK) queue.Peek(out _, out minScore);
+                        }
+                        else if (score > minScore)
+                        {
+                            queue.TryDequeue(out _, out _);
+                            queue.Enqueue(id, score);
+                            queue.Peek(out _, out minScore);
+                        }
+                    }
+
+                    var results = new SearchResult[queue.Count];
+                    for (int i = results.Length - 1; i >= 0; i--)
+                    {
+                        queue.TryDequeue(out int id, out float score);
+                        string meta = id < metaCount ? _metadata[id] : string.Empty;
+                        results[i] = new SearchResult(id, score, meta);
+                    }
+                    return results;
+                }
+                finally
+                {
+                    ArrayPool<(int Id, float Dist)>.Shared.Return(heapBuf);
+                    if (scratch != null) ArrayPool<float>.Shared.Return(scratch);
+                }
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
+            }
+        }
+
+        /// <summary>
+        /// Zero-downtime compaction: snapshots active vectors under a brief read lock, builds compacted
+        /// storage and 1-bit binary codes off-lock while readers continue serving queries uninterrupted,
+        /// catches up concurrent additions/deletions, and atomically swaps internal state.
+        /// Returns an ID map where <c>map[oldId]</c> is the new dense ID or <c>-1</c> if deleted.
+        /// </summary>
+        public int[] Compact()
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+            int snapCount;
+            long snapVersion;
+            ulong[] snapTombstones;
+            float[][] activeVecs;
+            List<string> snapMeta;
+            int[] idMap;
+
+            EnterReadLockSafe();
+            try
+            {
+                snapCount = _storage.Count;
+                snapVersion = _version;
+                snapTombstones = _tombstones.SnapshotBits(snapCount);
+                snapMeta = new List<string>(snapCount);
+                idMap = new int[snapCount];
+                Array.Fill(idMap, -1);
+
+                int activeCount = 0;
+                for (int i = 0; i < snapCount; i++)
+                {
+                    if (!TombstoneSet.IsBitSet(snapTombstones, i)) activeCount++;
+                }
+
+                activeVecs = new float[activeCount][];
+                int newId = 0;
+                for (int oldId = 0; oldId < snapCount; oldId++)
+                {
+                    if (TombstoneSet.IsBitSet(snapTombstones, oldId)) continue;
+                    idMap[oldId] = newId;
+                    var copy = new float[Dimensions];
+                    _storage.ReadVector(oldId, copy);
+                    activeVecs[newId] = copy;
+                    snapMeta.Add(oldId < _metadata.Count ? _metadata[oldId] : string.Empty);
+                    newId++;
+                }
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
+            }
+
+            var newStorage = new InMemoryVectorStorage(Dimensions);
+            var newBinary = new BinaryVectorStorage(Dimensions, Math.Max(16, activeVecs.Length));
+            for (int i = 0; i < activeVecs.Length; i++)
+            {
+                newStorage.Append(activeVecs[i]);
+                newBinary.Append(activeVecs[i]);
+            }
+            var newTombstones = new TombstoneSet(Math.Max(16, activeVecs.Length));
+
+            EnterWriteLockSafe();
+            try
+            {
+                int liveCount = _storage.Count;
+                if (_version != snapVersion)
+                {
+                    for (int oldId = 0; oldId < snapCount; oldId++)
+                    {
+                        if (idMap[oldId] >= 0 && _tombstones.IsDeleted(oldId))
+                        {
+                            newTombstones.MarkDeleted(idMap[oldId], newStorage.Count);
+                            idMap[oldId] = -1;
+                        }
+                    }
+
+                    if (liveCount > snapCount)
+                    {
+                        Array.Resize(ref idMap, liveCount);
+                        float[] vecBuf = ArrayPool<float>.Shared.Rent(Dimensions);
+                        try
+                        {
+                            for (int oldId = snapCount; oldId < liveCount; oldId++)
+                            {
+                                if (_tombstones.IsDeleted(oldId))
+                                {
+                                    idMap[oldId] = -1;
+                                    continue;
+                                }
+
+                                Span<float> vec = vecBuf.AsSpan(0, Dimensions);
+                                _storage.ReadVector(oldId, vec);
+                                int mapped = newStorage.Count;
+                                newStorage.Append(vec);
+                                newBinary.Append(vec);
+                                snapMeta.Add(oldId < _metadata.Count ? _metadata[oldId] : string.Empty);
+                                idMap[oldId] = mapped;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(vecBuf);
+                        }
+                    }
+                }
+
+                IVectorStorage oldStorage = _storage;
+                BinaryVectorStorage oldBinary = _binaryStorage;
+
+                _storage = newStorage;
+                _inMemoryStorage = newStorage;
+                _mmfStorage = null;
+                _isZeroCopyStorage = true;
+                _binaryStorage = newBinary;
+                _metadata = snapMeta;
+                _tombstones = newTombstones;
+                _tombstones.EnsureCapacity(newStorage.Count);
+                _version++;
+
+                if (!_leaveStorageOpen)
+                {
+                    oldStorage.Dispose();
+                }
+                oldBinary.Dispose();
+                return idMap;
+            }
+            finally
+            {
+                _rwLock.ExitWriteLock();
             }
         }
 
