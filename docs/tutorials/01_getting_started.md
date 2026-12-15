@@ -1,6 +1,6 @@
 # Tutorial 01: Getting Started with Glacier.Vector
 
-Create an embedded `.NET 10` vector index, add embeddings, and run both exact similarity search and zero-allocation HNSW search in-process.
+Create an embedded `.NET 10` vector index, add embeddings, and run exact, filtered, Vamana/DiskANN, and zero-allocation HNSW search in-process.
 
 ## What You Build
 
@@ -46,9 +46,14 @@ query[1] = 0.19f;
 SearchResult[] exactHits = exactIndex.Search(query, topK: 2);
 Console.WriteLine($"Exact top hit: id={exactHits[0].Id}, score={exactHits[0].Score:F4}, meta={exactHits[0].Metadata}");
 
-Span<SearchResult> hnswHits = stackalloc SearchResult[2];
-int count = hnsw.Search(query, hnswHits, efSearch: 32);
+SearchResult[] hnswHits = new SearchResult[2];
+int count = hnsw.Search(query, hnswHits.AsSpan(), efSearch: 32);
 Console.WriteLine($"HNSW top hit: id={hnswHits[0].Id}, score={hnswHits[0].Score:F4} (returned={count})");
+
+// Filtered search + online soft-delete + zero-downtime Compact()
+var tlsHits = hnsw.SearchFiltered(query, topK: 1, (_, meta) => meta.Contains("TLS"));
+exactIndex.Delete(0);
+exactIndex.Compact();
 ```
 
 ## Step 3: Run the Program and Sample Benchmark
@@ -65,6 +70,6 @@ dotnet run --project samples/Glacier.Vector.Demo/Glacier.Vector.Demo.csproj -c R
 
 ## Next Steps
 
-- Read the [User Manual](../manual.md) for `MmfVectorStorage`, `PagedVectorStorage`, certified exact `CsvSvdMipsIndex`, `IvfPqIndex`, and 1-bit Hadamard/RaBitQ compression.
+- Read the [User Manual](../manual.md) for `VamanaVectorIndex`, `Int4QuantizedIndex`, filtered ANN search, soft-delete + `Compact()`, `MmfVectorStorage`, `PagedVectorStorage`, certified exact `CsvSvdMipsIndex`, `IvfPqIndex`, and 1-bit Hadamard/RaBitQ compression.
 - Read [MCP Server Setup](../mcp.md) to expose `add_vector` and `search_vectors` to AI assistants via `Glacier.Vector.Host`.
-- Review [Architecture](../architecture.md) for SIMD dispatch (`Vector512`, AVX2 `dp4a`, CUDA PTX) and zero-allocation HNSW heaps.
+- Review [Architecture](../architecture.md) for SIMD dispatch (`Vector512`, AVX2 `dp4a`), heterogeneous GPU acceleration (`Glacier.Gpu v2.0.0` CUDA / AMD HIP / Vulkan), and zero-allocation graph heaps.

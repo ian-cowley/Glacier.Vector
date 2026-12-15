@@ -3,6 +3,7 @@ namespace Glacier.Vector.Index;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics.X86;
 using System.Threading;
@@ -16,15 +17,18 @@ using Glacier.Vector.Storage;
 /// </summary>
 public sealed unsafe class HnswVectorIndex : IDisposable
 {
-    private readonly IVectorStorage _storage;
-    private readonly InMemoryVectorStorage? _inMemoryStorage;
-    private readonly bool _isZeroCopyStorage;
+    private IVectorStorage _storage;
+    private InMemoryVectorStorage? _inMemoryStorage;
+    private bool _isZeroCopyStorage;
     private readonly int _m;
     private readonly int _m0;
     private readonly int _efConstruction;
     private readonly double _mL;
+    private readonly bool _leaveStorageOpen;
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.SupportsRecursion);
-    private readonly List<string> _metadata = new();
+    private List<string> _metadata = new();
+    private TombstoneSet _tombstones = new();
+    private long _version = 1;
     private bool _disposed;
     private int _disposeFlag;
 
@@ -32,7 +36,7 @@ public sealed unsafe class HnswVectorIndex : IDisposable
     // Node ID * M0 -> list of neighbor IDs (terminated by -1)
     private int[] _layer0Edges;
     // Per upper layer (layer - 1): Node ID * M -> neighbor IDs (terminated by -1)
-    private readonly List<int[]> _upperLayers = new();
+    private List<int[]> _upperLayers = new();
     private int[] _nodeMaxLayers;
     private int _enterNodeId = -1;
     private int _maxLayer = -1;
@@ -46,6 +50,8 @@ public sealed unsafe class HnswVectorIndex : IDisposable
 
     public int Dimensions => _storage.Dimensions;
     public int Count => _storage.Count;
+    public int DeletedCount => _tombstones.DeletedCount;
+    public int ActiveCount => Math.Max(0, _storage.Count - _tombstones.DeletedCount);
     public int M => _m;
     public int EfConstruction => _efConstruction;
 
@@ -54,6 +60,16 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         int m = 16,
         int efConstruction = 100,
         int initialCapacity = 65536)
+        : this(storage, m, efConstruction, initialCapacity, leaveStorageOpen: true)
+    {
+    }
+
+    public HnswVectorIndex(
+        IVectorStorage storage,
+        int m,
+        int efConstruction,
+        int initialCapacity,
+        bool leaveStorageOpen)
     {
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _inMemoryStorage = storage as InMemoryVectorStorage;
@@ -62,6 +78,7 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(initialCapacity, 1);
 
         _isZeroCopyStorage = storage is InMemoryVectorStorage;
+        _leaveStorageOpen = leaveStorageOpen;
         _m = m;
         _m0 = checked(2 * m);
         _efConstruction = efConstruction;
@@ -72,6 +89,7 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         Array.Fill(_layer0Edges, -1);
         _nodeMaxLayers = new int[cap];
         Array.Fill(_nodeMaxLayers, -1);
+        _tombstones = new TombstoneSet(cap);
 
         // If storage already contains vectors, index them
         if (storage.Count > 0)
@@ -160,11 +178,51 @@ public sealed unsafe class HnswVectorIndex : IDisposable
             int id = _storage.Count;
             _storage.Append(vector);
             _metadata.Add(metadata ?? string.Empty);
+            _tombstones.EnsureCapacity(_storage.Count);
             InsertInternal(id, vector);
+            _version++;
         }
         finally
         {
             _rwLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// Marks <paramref name="id"/> as soft-deleted. Deleted nodes remain traversable in the HNSW graph
+    /// to preserve routing connectivity until <see cref="Compact"/> runs, and are never returned in results.
+    /// </summary>
+    public bool Delete(int id)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        EnterWriteLockSafe();
+        try
+        {
+            bool marked = _tombstones.MarkDeleted(id, _storage.Count);
+            if (marked) _version++;
+            return marked;
+        }
+        finally
+        {
+            _rwLock.ExitWriteLock();
+        }
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="id"/> has been soft-deleted.
+    /// </summary>
+    public bool IsDeleted(int id)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        EnterReadLockSafe();
+        try
+        {
+            if ((uint)id >= (uint)_storage.Count) return false;
+            return _tombstones.IsDeleted(id);
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
         }
     }
 
@@ -296,7 +354,7 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         EnterReadLockSafe();
         try
         {
-            return SearchLocked(query, destination, efSearch);
+            return SearchLocked(query, destination, efSearch, ReadOnlySpan<ulong>.Empty, predicate: null);
         }
         finally
         {
@@ -305,7 +363,12 @@ public sealed unsafe class HnswVectorIndex : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private int SearchLocked(ReadOnlySpan<float> query, Span<SearchResult> destination, int efSearch)
+    private int SearchLocked(
+        ReadOnlySpan<float> query,
+        Span<SearchResult> destination,
+        int efSearch,
+        ReadOnlySpan<ulong> allowedBitmask,
+        VectorFilterPredicate? predicate)
     {
         if (_enterNodeId == -1) return 0;
 
@@ -359,7 +422,7 @@ public sealed unsafe class HnswVectorIndex : IDisposable
             // Beam search at layer 0
             int topK = destination.Length;
             int ef = Math.Max(efSearch, topK);
-            SearchLayer(query, currObj, ef, 0, scratch, pFlat);
+            SearchLayer(query, currObj, ef, 0, scratch, pFlat, filterDeleted: true, allowedBitmask, predicate);
 
             ref var w = ref scratch.Results;
             int resultCount = Math.Min(topK, w.Count);
@@ -411,7 +474,7 @@ public sealed unsafe class HnswVectorIndex : IDisposable
             if (count <= 0) return Array.Empty<SearchResult>();
 
             var results = new SearchResult[count];
-            int written = SearchLocked(query, results.AsSpan(), efSearch);
+            int written = SearchLocked(query, results.AsSpan(), efSearch, ReadOnlySpan<ulong>.Empty, predicate: null);
             if (written < count)
             {
                 Array.Resize(ref results, written);
@@ -424,7 +487,196 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    /// <summary>
+    /// Performs adaptive filtered ANN search using a precomputed bitmask:
+    /// runs direct SIMD scan over set bits when selectivity is below 5%, or inline pre-filtered HNSW
+    /// with selectivity-scaled <c>efSearch</c> and exact fallback otherwise.
+    /// </summary>
+    public SearchResult[] SearchFiltered(
+        ReadOnlySpan<float> query,
+        int topK,
+        ReadOnlySpan<ulong> allowedBitmask,
+        int efSearch = 64)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        if (query.Length != Dimensions)
+            throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+        if (topK <= 0 || allowedBitmask.IsEmpty) return Array.Empty<SearchResult>();
+
+        EnterReadLockSafe();
+        try
+        {
+            int total = _storage.Count;
+            if (total == 0) return Array.Empty<SearchResult>();
+
+            int matchCount = FilteredSearchHelper.CountSetBits(allowedBitmask, total);
+            if (matchCount == 0) return Array.Empty<SearchResult>();
+
+            var results = new SearchResult[Math.Min(topK, matchCount)];
+            double selectivity = matchCount / (double)total;
+
+            if (selectivity >= FilteredSearchHelper.LowSelectivityThreshold && matchCount > topK * 2 && _enterNodeId != -1)
+            {
+                int adaptedEf = FilteredSearchHelper.ComputeAdaptiveEf(Math.Max(efSearch, topK), selectivity, total);
+                int written = SearchLocked(query, results.AsSpan(), adaptedEf, allowedBitmask, predicate: null);
+                if (written >= results.Length) return results;
+            }
+
+            int exactWritten = ExactFilteredScanLocked(query, results.AsSpan(), allowedBitmask, predicate: null);
+            if (exactWritten < results.Length) Array.Resize(ref results, exactWritten);
+            return results;
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// Performs adaptive filtered ANN search evaluating <paramref name="predicate"/> over each candidate's ID and metadata.
+    /// Falls back automatically to an exact filtered scan if post-filtered traversal finds fewer than <paramref name="topK"/> matches.
+    /// </summary>
+    public SearchResult[] SearchFiltered(
+        ReadOnlySpan<float> query,
+        int topK,
+        VectorFilterPredicate predicate,
+        int efSearch = 64)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        ArgumentNullException.ThrowIfNull(predicate);
+        if (query.Length != Dimensions)
+            throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+        if (topK <= 0) return Array.Empty<SearchResult>();
+
+        EnterReadLockSafe();
+        try
+        {
+            int total = _storage.Count;
+            int active = Math.Max(0, total - _tombstones.DeletedCount);
+            if (active == 0) return Array.Empty<SearchResult>();
+
+            var results = new SearchResult[Math.Min(topK, active)];
+            if (_enterNodeId != -1)
+            {
+                int adaptedEf = Math.Min(total, Math.Max(efSearch * 4, topK * 8));
+                int written = SearchLocked(query, results.AsSpan(), adaptedEf, ReadOnlySpan<ulong>.Empty, predicate);
+                if (written >= results.Length) return results;
+            }
+
+            int exactWritten = ExactFilteredScanLocked(query, results.AsSpan(), ReadOnlySpan<ulong>.Empty, predicate);
+            if (exactWritten < results.Length) Array.Resize(ref results, exactWritten);
+            return results;
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    private int ExactFilteredScanLocked(
+        ReadOnlySpan<float> query,
+        Span<SearchResult> destination,
+        ReadOnlySpan<ulong> allowedBitmask,
+        VectorFilterPredicate? predicate)
+    {
+        int total = _storage.Count;
+        int topK = destination.Length;
+        var scratch = GetScratch();
+        if (!_isZeroCopyStorage) scratch.EnsureVectorBuffers(Dimensions);
+
+        float[]? singleChunk = null;
+        _inMemoryStorage?.TryGetSingleChunkArray(out singleChunk, out _);
+
+        var heapBuf = ArrayPool<(int Id, float Dist)>.Shared.Rent(topK + 1);
+        var queue = new ValueMinHeap(heapBuf);
+        float minScore = float.MinValue;
+        bool hasBitmask = !allowedBitmask.IsEmpty;
+        bool checkDeleted = _tombstones.HasAnyDeleted;
+        int metaCount = _metadata.Count;
+        int dims = Dimensions;
+
+        try
+        {
+            fixed (float* pFlat = singleChunk)
+            {
+                if (hasBitmask)
+                {
+                    int maxWords = Math.Min(allowedBitmask.Length, (total + 63) >> 6);
+                    for (int w = 0; w < maxWords; w++)
+                    {
+                        ulong word = allowedBitmask[w];
+                        int baseId = w << 6;
+                        while (word != 0UL)
+                        {
+                            int bit = BitOperations.TrailingZeroCount(word);
+                            word &= word - 1UL;
+                            int id = baseId + bit;
+                            if (id >= total) break;
+                            if (checkDeleted && _tombstones.IsDeleted(id)) continue;
+
+                            ReadOnlySpan<float> vec = pFlat != null
+                                ? new ReadOnlySpan<float>(pFlat + (nint)id * dims, dims)
+                                : ReadVectorInto(id, scratch.VecBufA);
+                            float score = DistanceKernels.DotProduct(query, vec);
+                            if (queue.Count < topK)
+                            {
+                                queue.Enqueue(id, score);
+                                if (queue.Count == topK) queue.Peek(out _, out minScore);
+                            }
+                            else if (score > minScore)
+                            {
+                                queue.TryDequeue(out _, out _);
+                                queue.Enqueue(id, score);
+                                queue.Peek(out _, out minScore);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (int id = 0; id < total; id++)
+                    {
+                        if (checkDeleted && _tombstones.IsDeleted(id)) continue;
+                        if (predicate is not null)
+                        {
+                            string m = id < metaCount ? _metadata[id] : string.Empty;
+                            if (!predicate(id, m)) continue;
+                        }
+
+                        ReadOnlySpan<float> vec = pFlat != null
+                            ? new ReadOnlySpan<float>(pFlat + (nint)id * dims, dims)
+                            : ReadVectorInto(id, scratch.VecBufA);
+                        float score = DistanceKernels.DotProduct(query, vec);
+                        if (queue.Count < topK)
+                        {
+                            queue.Enqueue(id, score);
+                            if (queue.Count == topK) queue.Peek(out _, out minScore);
+                        }
+                        else if (score > minScore)
+                        {
+                            queue.TryDequeue(out _, out _);
+                            queue.Enqueue(id, score);
+                            queue.Peek(out _, out minScore);
+                        }
+                    }
+                }
+            }
+
+            int written = queue.Count;
+            for (int i = written - 1; i >= 0; i--)
+            {
+                queue.TryDequeue(out int id, out float score);
+                string meta = id < metaCount ? _metadata[id] : string.Empty;
+                destination[i] = new SearchResult(id, score, meta);
+            }
+            return written;
+        }
+        finally
+        {
+            ArrayPool<(int Id, float Dist)>.Shared.Return(heapBuf);
+        }
+    }
+
     private void SearchLayer(
         ReadOnlySpan<float> query,
         int enterNode,
@@ -432,6 +684,19 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         int layer,
         HnswSearchScratch scratch,
         float* pFlat)
+        => SearchLayer(query, enterNode, ef, layer, scratch, pFlat, filterDeleted: false, ReadOnlySpan<ulong>.Empty, predicate: null);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void SearchLayer(
+        ReadOnlySpan<float> query,
+        int enterNode,
+        int ef,
+        int layer,
+        HnswSearchScratch scratch,
+        float* pFlat,
+        bool filterDeleted,
+        ReadOnlySpan<ulong> allowedBitmask,
+        VectorFilterPredicate? predicate)
     {
         scratch.EnsureCapacity(_storage.Count, ef);
 
@@ -451,6 +716,10 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         int dims = Dimensions;
         int[]? layer0 = layer == 0 ? _layer0Edges : null;
         int m0 = _m0;
+        bool checkDeleted = filterDeleted && _tombstones.HasAnyDeleted;
+        bool hasBitmask = !allowedBitmask.IsEmpty;
+        bool hasPred = predicate is not null;
+        int metaCount = _metadata.Count;
 
         fixed (uint* pVisited = scratch.VisitedTags)
         {
@@ -459,15 +728,24 @@ public sealed unsafe class HnswVectorIndex : IDisposable
                 : ReadVectorInto(enterNode, scratch.VecBufA);
             float dEnter = ComputeDistance(query, enterVec);
             candidates.Enqueue(enterNode, dEnter);
-            results.Enqueue(enterNode, dEnter);
             pVisited[enterNode] = tag;
 
-            float worstDist = dEnter;
+            bool enterEligible = (!checkDeleted || !_tombstones.IsDeleted(enterNode))
+                              && (!hasBitmask || FilteredSearchHelper.IsBitSet(allowedBitmask, enterNode))
+                              && (!hasPred || predicate!(enterNode, enterNode < metaCount ? _metadata[enterNode] : string.Empty));
+            if (enterEligible)
+            {
+                results.Enqueue(enterNode, dEnter);
+            }
+
+            float worstDist = enterEligible ? dEnter : float.MaxValue;
+            int traversed = 1;
 
             while (candidates.Count > 0)
             {
                 candidates.TryDequeue(out int c, out float dC);
                 if (results.Count >= ef && dC > worstDist) break;
+                if (traversed > ef * 4 && results.Count == 0 && (hasBitmask || hasPred)) break;
 
                 ReadOnlySpan<int> neighbors = layer0 != null
                     ? new ReadOnlySpan<int>(layer0, c * m0, m0)
@@ -495,7 +773,12 @@ public sealed unsafe class HnswVectorIndex : IDisposable
                             : ReadVectorInto(e, scratch.VecBufA);
                         float dE = ComputeDistance(query, vecE);
 
-                        if (dE < worstDist || results.Count < ef)
+                        bool eDeleted = checkDeleted && _tombstones.IsDeleted(e);
+                        bool eMatches = !eDeleted
+                                     && (!hasBitmask || FilteredSearchHelper.IsBitSet(allowedBitmask, e))
+                                     && (!hasPred || predicate!(e, e < metaCount ? _metadata[e] : string.Empty));
+
+                        if (eMatches && (dE < worstDist || results.Count < ef))
                         {
                             candidates.Enqueue(e, dE);
                             results.Enqueue(e, dE);
@@ -503,7 +786,19 @@ public sealed unsafe class HnswVectorIndex : IDisposable
                             {
                                 results.TryDequeue(out _, out _);
                             }
-                            results.Peek(out _, out worstDist);
+                            if (results.Count >= ef)
+                            {
+                                results.Peek(out _, out worstDist);
+                            }
+                            traversed++;
+                        }
+                        else if (eDeleted || hasBitmask || hasPred)
+                        {
+                            if (dE < worstDist || traversed < ef * 2)
+                            {
+                                candidates.Enqueue(e, dE);
+                                traversed++;
+                            }
                         }
                     }
                 }
@@ -662,6 +957,134 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// Zero-downtime compaction: snapshots active vectors under a brief read lock, builds a fresh compacted
+    /// HNSW graph off-lock while readers continue querying uninterrupted, catches up concurrent mutations,
+    /// and atomically swaps internal graph and storage references.
+    /// Returns an ID map where <c>map[oldId]</c> is the new dense ID or <c>-1</c> if deleted.
+    /// </summary>
+    public int[] Compact()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+        int snapCount;
+        long snapVersion;
+        ulong[] snapTombstones;
+        float[][] activeVecs;
+        List<string> snapMeta;
+        int[] idMap;
+
+        EnterReadLockSafe();
+        try
+        {
+            snapCount = _storage.Count;
+            snapVersion = _version;
+            snapTombstones = _tombstones.SnapshotBits(snapCount);
+            snapMeta = new List<string>(snapCount);
+            idMap = new int[snapCount];
+            Array.Fill(idMap, -1);
+
+            int activeCount = 0;
+            for (int i = 0; i < snapCount; i++)
+            {
+                if (!TombstoneSet.IsBitSet(snapTombstones, i)) activeCount++;
+            }
+
+            activeVecs = new float[activeCount][];
+            int newId = 0;
+            for (int oldId = 0; oldId < snapCount; oldId++)
+            {
+                if (TombstoneSet.IsBitSet(snapTombstones, oldId)) continue;
+                idMap[oldId] = newId;
+                var copy = new float[Dimensions];
+                _storage.ReadVector(oldId, copy);
+                activeVecs[newId] = copy;
+                snapMeta.Add(oldId < _metadata.Count ? _metadata[oldId] : string.Empty);
+                newId++;
+            }
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+
+        // Build compacted HNSW graph completely off-lock
+        var newStorage = new InMemoryVectorStorage(Dimensions);
+        using var shadowHnsw = new HnswVectorIndex(newStorage, _m, _efConstruction, Math.Max(65536, activeVecs.Length + 16), leaveStorageOpen: true);
+        for (int i = 0; i < activeVecs.Length; i++)
+        {
+            shadowHnsw.Add(activeVecs[i], snapMeta[i]);
+        }
+
+        EnterWriteLockSafe();
+        try
+        {
+            int liveCount = _storage.Count;
+            if (_version != snapVersion)
+            {
+                for (int oldId = 0; oldId < snapCount; oldId++)
+                {
+                    if (idMap[oldId] >= 0 && _tombstones.IsDeleted(oldId))
+                    {
+                        shadowHnsw._tombstones.MarkDeleted(idMap[oldId], shadowHnsw.Count);
+                        idMap[oldId] = -1;
+                    }
+                }
+
+                if (liveCount > snapCount)
+                {
+                    Array.Resize(ref idMap, liveCount);
+                    float[] vecBuf = ArrayPool<float>.Shared.Rent(Dimensions);
+                    try
+                    {
+                        for (int oldId = snapCount; oldId < liveCount; oldId++)
+                        {
+                            if (_tombstones.IsDeleted(oldId))
+                            {
+                                idMap[oldId] = -1;
+                                continue;
+                            }
+
+                            Span<float> vec = vecBuf.AsSpan(0, Dimensions);
+                            _storage.ReadVector(oldId, vec);
+                            int mapped = shadowHnsw.Count;
+                            string meta = oldId < _metadata.Count ? _metadata[oldId] : string.Empty;
+                            shadowHnsw.Add(vec, meta);
+                            idMap[oldId] = mapped;
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<float>.Shared.Return(vecBuf);
+                    }
+                }
+            }
+
+            IVectorStorage oldStorage = _storage;
+            _storage = shadowHnsw._storage;
+            _inMemoryStorage = newStorage;
+            _isZeroCopyStorage = true;
+            _layer0Edges = shadowHnsw._layer0Edges;
+            _upperLayers = shadowHnsw._upperLayers;
+            _nodeMaxLayers = shadowHnsw._nodeMaxLayers;
+            _enterNodeId = shadowHnsw._enterNodeId;
+            _maxLayer = shadowHnsw._maxLayer;
+            _metadata = shadowHnsw._metadata;
+            _tombstones = shadowHnsw._tombstones;
+            _version++;
+
+            if (!_leaveStorageOpen)
+            {
+                oldStorage.Dispose();
+            }
+            return idMap;
+        }
+        finally
+        {
+            _rwLock.ExitWriteLock();
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposeFlag, 1) != 0) return;
@@ -679,6 +1102,10 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         {
             if (_disposed) return;
             Volatile.Write(ref _disposed, true);
+            if (!_leaveStorageOpen)
+            {
+                _storage?.Dispose();
+            }
         }
         finally
         {

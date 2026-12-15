@@ -29,7 +29,8 @@ namespace Glacier.Vector.Demo
             Console.WriteLine($"  - CPU AVX2 Vector256:   {Vector256.IsHardwareAccelerated && Avx2.IsSupported}");
             Console.WriteLine($"  - CPU Cores / Threads:  {Environment.ProcessorCount}");
             Console.WriteLine($"  - NVIDIA RTX 4060 dGPU: {GpuVectorAccelerator.IsNvidiaAvailable} (Direct nvcuda.dll PTX)");
-            Console.WriteLine($"  - AMD Radeon 890M APU:  {GpuVectorAccelerator.IsAmdAvailable} (Direct amdhip64.dll)");
+            Console.WriteLine($"  - AMD Radeon 890M APU:  {GpuVectorAccelerator.IsAmdAvailable} (ROCm/HIP COv5 HSACO + Vulkan)");
+            Console.WriteLine($"  - Vulkan Compute:       {GpuVectorAccelerator.IsVulkanAvailable}");
             Console.WriteLine();
 
             // Initialize storage and search index

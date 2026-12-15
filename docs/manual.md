@@ -5,12 +5,13 @@
 1. [Installation](#1-installation)
 2. [Storage Backends (`IVectorStorage` & `BinaryVectorStorage`)](#2-storage-backends-ivectorstorage--binaryvectorstorage)
 3. [Exact Search (`VectorIndex` & `CsvSvdMipsIndex`)](#3-exact-search-vectorindex--csvsvdmipsindex)
-4. [HNSW Graph Search (`HnswVectorIndex`)](#4-hnsw-graph-search-hnswvectorindex)
-5. [IVF-PQ Compressed Search (`IvfPqIndex`)](#5-ivf-pq-compressed-search-ivfpqindex)
-6. [Distance Kernels & Quantized Dot Products](#6-distance-kernels--quantized-dot-products)
-7. [Hadamard / RaBitQ 1-Bit Compression](#7-hadamard--rabitq-1-bit-compression)
-8. [NVIDIA CUDA GPU Acceleration](#8-nvidia-cuda-gpu-acceleration)
-9. [Building, Testing & Demo](#9-building--testing--demo)
+4. [HNSW & Vamana/DiskANN Graph Search (`HnswVectorIndex` & `VamanaVectorIndex`)](#4-hnsw-graph-search-hnswvectorindex)
+5. [IVF-PQ & INT4 Compressed Search (`IvfPqIndex` & `Int4QuantizedIndex`)](#5-ivf-pq-compressed-search-ivfpqindex)
+6. [Filtered ANN, Soft-Delete & Zero-Downtime `Compact()`](#6-distance-kernels--quantized-dot-products)
+7. [Distance Kernels & Quantized Dot Products](#6-distance-kernels--quantized-dot-products)
+8. [Hadamard / RaBitQ 1-Bit Compression](#7-hadamard--rabitq-1-bit-compression)
+9. [Heterogeneous GPU Acceleration (CUDA, AMD ROCm/HIP, Vulkan)](#8-nvidia-cuda-gpu-acceleration)
+10. [Building, Testing & Demo](#9-building--testing--demo)
 
 ---
 
@@ -113,6 +114,18 @@ int count = hnsw.Search(new float[128], destination, efSearch: 64);
 - `efConstruction` (default `64`): Candidate list size during graph insertion.
 - `efSearch` (default `64`): Candidate list size during queries. Prefer `Search(ReadOnlySpan<float> query, Span<SearchResult> destination, int efSearch)` on hot paths: it reuses struct heaps and thread-local scratch buffers so query allocations stay at `0 B` per query.
 
+### `VamanaVectorIndex` (DiskANN Graph Index)
+
+`VamanaVectorIndex` implements a single-layer Vamana graph rooted at the dataset medoid with two-pass `RobustPrune` ($\alpha$-RNG angular diversity) and `[ThreadStatic]` beam search (`0 B/query` on `Span<SearchResult>`):
+
+```csharp
+using var storage = new InMemoryVectorStorage(dimensions: 128);
+using var vamana = new VamanaVectorIndex(storage, maxDegree: 32, buildBeamWidth: 100, alpha: 1.2f, leaveStorageOpen: false);
+
+int id = vamana.Add(vec, "Doc_0");
+SearchResult[] hits = vamana.Search(query, topK: 10, beamWidth: 64);
+```
+
 ---
 
 ## 5. IVF-PQ Compressed Search (`IvfPqIndex`)
@@ -142,6 +155,21 @@ SearchResult[] hits = ivf.Search(new float[dims], topK: 10, nprobe: 8);
 - `subVectorCount`: Defaults to `dimensions / 8` when divisible by `8` (`dimensions / 4` or `dimensions` otherwise). `dimensions % subVectorCount == 0` is required.
 - `nprobe` (default `16`): Number of nearest coarse centroids inspected per query using precomputed Asymmetric Distance Computation (ADC) lookup tables.
 
+### `Int4QuantizedIndex` (8x INT4 / Bit-Plane `PopCount`)
+
+`Int4QuantizedIndex` packs 4-bit quantized coordinates (2 nibbles/byte) with optional Hadamard rotation (`Int4QuantizationMode.HadamardRotated`), hardware `PopCount` bit-slicing (`Int4QuantizationMode.BitPlanePopcount`), and optional FP32 re-ranking:
+
+```csharp
+using var int4 = new Int4QuantizedIndex(dimensions: 128, mode: Int4QuantizationMode.HadamardRotated);
+int4.Add(vec, "Document A");
+SearchResult[] hits = int4.Search(query, topK: 5, oversampleFactor: 4);
+```
+
+### Filtered ANN, Soft-Delete & Zero-Downtime `Compact()`
+
+- **Filtered Search (`SearchFiltered`):** Pass a `VectorBitmaskFilter` (`ReadOnlySpan<ulong>`) or `VectorFilterPredicate` (`(id, meta) => ...`) to `VectorIndex`, `HnswVectorIndex`, `VamanaVectorIndex`, `IvfPqIndex`, or `Int4QuantizedIndex`. Below `5%` selectivity, bitmask searches automatically switch to direct `TrailingZeroCount` SIMD scans; above `5%`, graph indexes traverse through all active edges while admitting only matching items.
+- **Soft-Delete & Compaction:** Call `Delete(id)` / `IsDeleted(id)` (`ActiveCount`, `DeletedCount`) for instant exclusion without blocking readers, and call `Compact()` to rebuild compacted arrays/graphs off-lock before atomically swapping state.
+
 ---
 
 ## 6. Distance Kernels & Quantized Dot Products
@@ -151,7 +179,7 @@ All static helpers in `Glacier.Vector.Compute.DistanceKernels` automatically sel
 - **FP32:** `DotProduct`, `CosineDistance`, `CosineDistanceUnnormalized`, `L2Distance`, `L2DistanceSquared`
 - **Binary (64-bit / 32-bit packed):** `PackBinaryVector`, `HammingDistance`
 - **Signed INT8:** `DotInt8`, `SumInt8`, `DotInt8Quantized` (supports scaled `(scaleA, scaleB)` inputs), `DotFloatInt8`
-- **Packed UINT4 (2 nibbles/byte):** `PackUInt4`, `DotUInt4Packed(aPacked, bPacked, dimensions)`, `SumUInt4Packed`, `DotUInt4PackedQuantized`
+- **Packed UINT4 & Bit-Plane `PopCount`:** `PackUInt4`, `PackUInt4Affine`, `DotUInt4Packed`, `SumUInt4Packed`, `DotUInt4PackedQuantized`, `DotFloatUInt4Asymmetric`, `PackUInt4BitPlanes`, `DotBitPlanePopcount4`, `SumBitPlane4`
 
 ---
 
@@ -183,14 +211,15 @@ Additional helpers include `ApplyFwhtInPlace`, `ApplyRandomRotation`, `ApplyRand
 
 ---
 
-## 8. NVIDIA CUDA GPU Acceleration
+## 8. Heterogeneous GPU Acceleration (CUDA, AMD ROCm/HIP, Vulkan)
 
-`GpuVectorAccelerator` binds directly to `nvcuda.dll` / `libcuda.so.1`:
+`GpuVectorAccelerator` integrates `Glacier.Gpu v2.0.0` (`PinnedHostBuffer<T>`, `GpuBuffer<T>`, `GpuBufferPool<T>`, `DeviceSync`, `HsacoBundle`) across three hardware backends:
 
-- **`ScanChunkGpu`:** Scores a single query against a contiguous FP32 chunk, automatically picking Split-K warp reductions for `dimensions >= 128` and keying VRAM cache entries by `(storageId, chunkIndex, storageVersion)` (`storageId = 0` disables caching).
-- **`ScanChunkInt8Gpu`:** Scores quantized INT8 chunks via `dp4a.s32.s32` (or CPU SIMD INT8 when `GpuTarget.Cpu` / no NVIDIA GPU). Uncached 100k-vector INT8 scans pay host-to-device copy time per call, making CPU SIMD INT8 faster for single uncached passes.
-- **`BatchScanGpu`:** Computes `Database * Queries^T` score matrices across batched queries.
-- **`ReleaseGpuResources()`:** Releases cached VRAM allocations and CUDA execution slots explicitly (also registered on `AppDomain.CurrentDomain.ProcessExit`).
+- **NVIDIA CUDA (`GpuTarget.Nvidia`):** Direct PTX/SASS execution via `nvcuda.dll` / `libcuda.so.1` (`SplitK-FP32` and `dp4a.s32.s32` INT8).
+- **AMD ROCm/HIP (`GpuTarget.Amd`):** Multi-arch Code Object V5 `glacier_vector_kernels.hsaco` (`gfx1100`, `gfx1150`, `gfx1200`, `gfx1201`, `gfx90a`, `gfx942`, `gfx950`) via `AmdRdnaEngine`, falling back to AMD Vulkan compute if HIP is unavailable.
+- **Universal Vulkan (`GpuTarget.Vulkan`):** Embedded SPIR-V 1.3 workgroup-cooperative shaders via `VulkanEngine`.
+- **Dual-GPU (`GpuTarget.DualGpu`):** Partitions large vector scans concurrently across NVIDIA and AMD GPUs when both are present.
+- **`ReleaseGpuResources()`:** Releases pooled buffers, pipelines, streams, and VRAM cache entries cleanly across all backends (also registered on `AppDomain.CurrentDomain.ProcessExit`).
 
 ---
 

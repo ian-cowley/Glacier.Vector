@@ -28,5 +28,10 @@ public enum GpuTarget
     /// <summary>
     /// Forces CPU-only execution with AVX-512 / AVX2 SIMD vectorization.
     /// </summary>
-    Cpu = 4
+    Cpu = 4,
+
+    /// <summary>
+    /// Targets universal Vulkan compute acceleration across AMD, NVIDIA, and Intel GPUs.
+    /// </summary>
+    Vulkan = 5
 }

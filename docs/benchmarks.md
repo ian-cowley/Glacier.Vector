@@ -5,9 +5,9 @@ All measurements below were captured directly from `Glacier.Vector.Benchmarks` i
 ## Test Environment
 
 - **CPU:** AMD Ryzen AI 9 HX 370 w/ Radeon 890M (12 physical cores / 24 logical threads, Zen 5, AVX-512)
-- **GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6)
+- **GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6) & AMD Radeon 890M Integrated GPU (RDNA 3.5, `gfx1150`, Wave32)
 - **Memory & OS:** 31 GB RAM, Microsoft Windows NT `10.0.26300.0`
-- **Runtime:** `.NET 10.0.15` (`.NET SDK 11.0.100`)
+- **Runtime:** `.NET 10.0.16` (`.NET SDK 11.0.100`)
 - **Command:**
 
 ```bash
@@ -77,3 +77,20 @@ Measured across `24` structured queries (`topK = 10`) comparing exact `VectorInd
 | `100,000 x 768D` (`r=64, K=256`) | `0.21 s` | `3.95 ms` | **0.83 ms** | **4.78x** | `99.5%` (`512` rows) | **24/24 (100.0%)** |
 | `250,000 x 384D` (`r=48, K=512`) | `0.40 s` | `9.55 ms` | **1.41 ms** | **6.79x** | `99.8%` (`512` rows) | **24/24 (100.0%)** |
 | `250,000 x 768D` (`r=64, K=512`) | `1.34 s` | `12.68 ms` | **2.61 ms** | **4.86x** | `99.8%` (`541` rows) | **24/24 (100.0%)** |
+
+## 8. Glacier.Vector v2.0.0: Vamana, INT4, Filtered ANN, Compaction & Heterogeneous GPU (`--v2`)
+
+Measured in `Release` mode (`.NET 10.0.16`, `dotnet run --project benchmarks/Glacier.Vector.Benchmarks/Glacier.Vector.Benchmarks.csproj -c Release -- --v2`):
+
+| Workload | Configuration / Scope | Measured Result | Notes |
+| :--- | :--- | ---: | :--- |
+| `VamanaVectorIndex` (Build & Zero-Alloc Search) | `2,000 x 128D` (`R=24, L=80, alpha=1.2`, `1,000` queries) | `40.2 us/q` (**24,860 QPS**) | Build `543.2 ms`; `99.5%` Recall@10 |
+| `Int4QuantizedIndex` (`ScalarAffine`) | `2,000 x 128D` (`1,000` queries, 8x compression) | `37.1 us/q` (**26,950 QPS**) | Ingest `4.5 ms` |
+| `Int4QuantizedIndex` (`HadamardRotated`) | `2,000 x 128D` (`1,000` queries, 8x compression) | `25.2 us/q` (**39,717 QPS**) | Ingest `5.9 ms` |
+| `Int4QuantizedIndex` (`BitPlanePopcount`) | `2,000 x 128D` (`1,000` queries, `PopCount`) | `44.1 us/q` (**22,698 QPS**) | Ingest `5.2 ms` |
+| `HnswVectorIndex.SearchFiltered` (`2%` selectivity) | `2,000 x 128D` (`VectorBitmaskFilter`) | **5.7 us/q** | Adaptive direct bitmask SIMD scan |
+| `HnswVectorIndex.SearchFiltered` (`50%` selectivity) | `2,000 x 128D` (`VectorBitmaskFilter`) | `103.8 us/q` | Inline pre-filtered graph traversal |
+| `VamanaVectorIndex.Compact()` | `25%` deleted of `2,000 x 128D` (`Active=1500`) | `302.4 ms` | Shadow-rebuild zero-downtime swap |
+| Chunk Scan (`100k x 1536D`, cached VRAM) | NVIDIA CUDA (`GpuTarget.Nvidia`) | **3.06 ms** (`32.7 M vec/s`) | `Glacier.Gpu v2.0.0` `GpuBufferPool<byte>` |
+| Chunk Scan (`100k x 1536D`, cached VRAM) | AMD ROCm/HIP (`GpuTarget.Amd`, `gfx1150` COv5) | **7.77 ms** (`12.9 M vec/s`) | Wave32 Split-K `.hsaco` over LPDDR5x UMA |
+| Chunk Scan (`100k x 1536D`, cached VRAM) | Universal Vulkan (`GpuTarget.Vulkan`, RTX 4060) | **2.80 ms** (`35.7 M vec/s`) | Workgroup-cooperative SPIR-V 1.3 |

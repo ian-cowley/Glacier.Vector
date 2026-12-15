@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.0.0
+
+- **Heterogeneous GPU Compute (`Glacier.Gpu v2.0.0`):** Upgraded `Glacier.Gpu` to `2.0.0` and refactored `GpuVectorAccelerator` to use `PinnedHostBuffer<T>`, `GpuBuffer<T>`, `GpuBufferPool<T>`, `DeviceSync`, and `HsacoBundle`. Added native AMD ROCm/HIP (`glacier_vector_kernels.hsaco` multi-arch COv5 bundle including `gfx1150`) and universal Vulkan SPIR-V 1.3 (`VulkanVectorShaders`) execution for FP32 Dot, FP32 L2, INT8, and Batch scans, plus `GpuTarget.Vulkan` and `GpuTarget.DualGpu` workload splitting (eliminating `NotSupportedException` for `Amd` and `DualGpu`).
+- **`VamanaVectorIndex` (DiskANN Graph Index):** Added `src/Glacier.Vector/Index/VamanaVectorIndex.cs` with medoid-rooted greedy beam search (`0 B` query allocation on `Span<SearchResult>`), two-pass `RobustPrune` ($\alpha$-RNG angular diversity), incremental `Add`, filtered search, online soft-delete, and zero-downtime `Compact()`.
+- **`Int4QuantizedIndex` & SIMD / `PopCount` Asymmetric Kernels:** Added `DistanceKernels.PackUInt4Affine`, `DotFloatUInt4Asymmetric` (AVX-512F / AVX2 nibble unpack + FMA), `PackUInt4BitPlanes`, `DotBitPlanePopcount4`, and `Int4QuantizedIndex` supporting `ScalarAffine`, `HadamardRotated`, and `BitPlanePopcount` modes with optional FP32 re-ranking.
+- **Filtered ANN Search (`SearchFiltered`):** Added `VectorBitmaskFilter` and `VectorFilterPredicate` with adaptive selectivity routing (direct `TrailingZeroCount` bitmask scan below `5%` selectivity; connectivity-preserving inline pre-filtering with scaled `efSearch`/`beamWidth` and exact fallback above `5%`) across `VectorIndex`, `HnswVectorIndex`, `VamanaVectorIndex`, `IvfPqIndex`, and `Int4QuantizedIndex`.
+- **Online Soft-Delete & Zero-Downtime `Compact()`:** Added `TombstoneSet` (`Delete`, `IsDeleted`, `DeletedCount`, `ActiveCount`) and lock-free shadow-rebuild `Compact()` across `VectorIndex`, `HnswVectorIndex`, `VamanaVectorIndex`, and `Int4QuantizedIndex`.
+- **Strict Native AOT Compliance:** Enabled `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>` and `<EnableAotAnalyzer>true</EnableAotAnalyzer>` across `Glacier.Vector` and `Glacier.Vector.Host` (`2.0.0`), verified `PublishAot=true` native binary execution, and added CI-safe hardware-guarded `V2UpgradeTests.cs` (`178/178` Release tests passing).
+
 ## v1.5.0
 
 - Added `EMeansClusterer` (`src/Glacier.Vector/Clustering/EMeansClusterer.cs`, `IsAotCompatible`, AVX-512/AVX2): mini-batch exponential-moving-average clustering based on Meta's *e-means* (`arXiv:2611.09501`, Table 2 scaling laws) with zero-allocation pooled scratch, periodic proportional-split dead-cluster revival, automatic small-`N` fallback, streaming `Fit(IVectorStorage, ...)`, and stateful online `UpdateBatch(...)` updates.
