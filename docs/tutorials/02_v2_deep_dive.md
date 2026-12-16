@@ -24,8 +24,9 @@ float[] v = new float[dim];
 v[0] = 1.0f;
 int id0 = vamana.Add(v, "doc-0");
 
-Span<SearchResult> hits = stackalloc SearchResult[8];
-int found = vamana.Search(v, hits, beamWidth: 48);
+// Pre-allocate once and reuse across queries for 0 B steady-state search allocations
+SearchResult[] hits = new SearchResult[8];
+int found = vamana.Search(v, hits.AsSpan(), beamWidth: 48);
 ```
 
 When RAM is tighter than your embeddings budget, swap `InMemoryVectorStorage` for `MmfVectorStorage` (OS virtual memory mapped) or `PagedVectorStorage` (bounded LRU disk cache aligned so vectors never split across page boundaries).
