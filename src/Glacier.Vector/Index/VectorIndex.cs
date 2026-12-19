@@ -1049,7 +1049,17 @@ namespace Glacier.Vector.Index
         /// catches up concurrent additions/deletions, and atomically swaps internal state.
         /// Returns an ID map where <c>map[oldId]</c> is the new dense ID or <c>-1</c> if deleted.
         /// </summary>
+        private readonly Lock _compactLock = new();
+
         public int[] Compact()
+        {
+            lock (_compactLock)
+            {
+                return CompactCore();
+            }
+        }
+
+        private int[] CompactCore()
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 

@@ -53,6 +53,10 @@ extern "C" __global__ void vector_dot_scan_splitk_fp32(
     uint32_t dims)
 {
     uint32_t wSize = (uint32_t)warpSize;
+    if (blockDim.x < wSize || (blockDim.x & (wSize - 1u)) != 0u)
+    {
+        return;
+    }
     uint32_t lane = threadIdx.x & (wSize - 1u);
     uint32_t waveInBlock = threadIdx.x / wSize;
     uint32_t wavesPerBlock = blockDim.x / wSize;
@@ -66,7 +70,7 @@ extern "C" __global__ void vector_dot_scan_splitk_fp32(
     const float* row = database + (size_t)vecIdx * dims;
     float sum = 0.0f;
 
-    if ((dims & 3u) == 0u)
+    if ((dims & 3u) == 0u && (((uintptr_t)query | (uintptr_t)row) & 15u) == 0u)
     {
         uint32_t dims4 = dims >> 2;
         const float4* q4 = reinterpret_cast<const float4*>(query);
@@ -153,6 +157,10 @@ extern "C" __global__ void vector_l2_scan_splitk_fp32(
     uint32_t dims)
 {
     uint32_t wSize = (uint32_t)warpSize;
+    if (blockDim.x < wSize || (blockDim.x & (wSize - 1u)) != 0u)
+    {
+        return;
+    }
     uint32_t lane = threadIdx.x & (wSize - 1u);
     uint32_t waveInBlock = threadIdx.x / wSize;
     uint32_t wavesPerBlock = blockDim.x / wSize;
@@ -166,7 +174,7 @@ extern "C" __global__ void vector_l2_scan_splitk_fp32(
     const float* row = database + (size_t)vecIdx * dims;
     float sum = 0.0f;
 
-    if ((dims & 3u) == 0u)
+    if ((dims & 3u) == 0u && (((uintptr_t)query | (uintptr_t)row) & 15u) == 0u)
     {
         uint32_t dims4 = dims >> 2;
         const float4* q4 = reinterpret_cast<const float4*>(query);
@@ -217,6 +225,10 @@ extern "C" __global__ void vector_dot_scan_int8(
     float combinedScale)
 {
     uint32_t wSize = (uint32_t)warpSize;
+    if (blockDim.x < wSize || (blockDim.x & (wSize - 1u)) != 0u)
+    {
+        return;
+    }
     uint32_t lane = threadIdx.x & (wSize - 1u);
     uint32_t waveInBlock = threadIdx.x / wSize;
     uint32_t wavesPerBlock = blockDim.x / wSize;

@@ -294,7 +294,17 @@ public sealed class Int4QuantizedIndex : IDisposable
     /// constructs compacted arrays off-lock while readers continue serving queries, and atomically swaps state.
     /// Returns an ID mapping array where <c>map[oldId]</c> is the new dense ID or <c>-1</c> if deleted.
     /// </summary>
+    private readonly Lock _compactLock = new();
+
     public int[] Compact()
+    {
+        lock (_compactLock)
+        {
+            return CompactCore();
+        }
+    }
+
+    private int[] CompactCore()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 

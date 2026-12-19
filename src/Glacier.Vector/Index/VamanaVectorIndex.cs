@@ -288,8 +288,24 @@ public sealed unsafe class VamanaVectorIndex : IDisposable
 
         if (state.MedoidId == -1 || state.Tombstones.IsDeleted(state.MedoidId))
         {
-            state.MedoidId = id;
-            return;
+            int replacementMedoid = -1;
+            for (int k = 0; k < id; k++)
+            {
+                if (!state.Tombstones.IsDeleted(k))
+                {
+                    replacementMedoid = k;
+                    break;
+                }
+            }
+
+            if (replacementMedoid == -1)
+            {
+                state.MedoidId = id;
+                return;
+            }
+
+            // Preserve connectivity to existing live nodes before linking the new node.
+            state.MedoidId = replacementMedoid;
         }
 
         var scratch = GetScratch();
@@ -1060,7 +1076,17 @@ public sealed unsafe class VamanaVectorIndex : IDisposable
     /// Vamana graph off-lock while concurrent queries continue uninterrupted, catches up any concurrent
     /// additions/deletions, and atomically swaps internal state.
     /// </summary>
+    private readonly Lock _compactLock = new();
+
     public int[] Compact()
+    {
+        lock (_compactLock)
+        {
+            return CompactCore();
+        }
+    }
+
+    private int[] CompactCore()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 

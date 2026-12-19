@@ -614,7 +614,8 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
             int topK = Math.Min(destination.Length, n);
 
             var sc = GetScratch();
-            EnsureScratchCapacity(sc, n, d, r, cCount);
+            int initialM = Math.Min(n, Math.Max(topK * 4, InitialCandidateCount));
+        EnsureScratchCapacity(sc, n, d, r, cCount, initialM);
             int gen = ++sc.Generation;
             if (gen == int.MaxValue)
             {
@@ -648,7 +649,6 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
             ComputeAllUpperBounds(hPar, clusterDots, normHPar, normHPerp, allUbs, n, r, parallelism);
 
             // Step 3: Select initial top-M candidates by upper bound (histogram pre-filter + min-heap)
-            int initialM = Math.Min(n, Math.Max(topK * 4, InitialCandidateCount));
             int[] candIds = sc.CandIds!;
             int nInit = SelectTopMCandidates(allUbs, n, initialM, candIds, sc.Histogram!);
 
@@ -1375,7 +1375,7 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
         }
     }
 
-    private static void EnsureScratchCapacity(SearchScratch sc, int n, int d, int r, int cCount)
+    private static void EnsureScratchCapacity(SearchScratch sc, int n, int d, int r, int cCount, int initialM)
     {
         if (sc.HPar == null || sc.HPar.Length < r) sc.HPar = new float[r];
         if (sc.HPerp == null || sc.HPerp.Length < d) sc.HPerp = new float[d];
@@ -1386,10 +1386,11 @@ public sealed unsafe class CsvSvdMipsIndex : IDisposable
             sc.EvaluatedGen = new int[n];
             sc.Generation = 0;
         }
-        if (sc.CandIds == null || sc.CandIds.Length < n) sc.CandIds = new int[Math.Min(n, 65536)];
         int bailoutCap = Math.Min(n, Math.Max(8192, n >> 3));
+        int candCap = Math.Max(bailoutCap, initialM);
+        if (sc.CandIds == null || sc.CandIds.Length < candCap) sc.CandIds = new int[candCap];
         if (sc.ExtraIds == null || sc.ExtraIds.Length < bailoutCap) sc.ExtraIds = new int[bailoutCap];
-        if (sc.CandScores == null || sc.CandScores.Length < bailoutCap) sc.CandScores = new float[bailoutCap];
+        if (sc.CandScores == null || sc.CandScores.Length < candCap) sc.CandScores = new float[candCap];
         sc.Histogram ??= new int[257];
     }
 
