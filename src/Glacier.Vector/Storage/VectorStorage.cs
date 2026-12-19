@@ -516,12 +516,20 @@ namespace Glacier.Vector.Storage
         public ReadOnlySpan<float> GetChunkSpan(int chunkIndex)
         {
             if (chunkIndex != 0) throw new ArgumentOutOfRangeException(nameof(chunkIndex));
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-            int count = Volatile.Read(ref _count);
-            byte* basePtr = (byte*)Volatile.Read(ref _basePointer);
-            if (basePtr == null || count == 0) return ReadOnlySpan<float>.Empty;
-            int totalFloats = checked((int)((long)count * Dimensions));
-            return new ReadOnlySpan<float>((float*)(basePtr + _dataOffset), totalFloats);
+            _rwLock.EnterReadLock();
+            try
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+                int count = _count;
+                byte* basePtr = (byte*)_basePointer;
+                if (basePtr == null || count == 0) return ReadOnlySpan<float>.Empty;
+                int totalFloats = checked((int)((long)count * Dimensions));
+                return new ReadOnlySpan<float>((float*)(basePtr + _dataOffset), totalFloats);
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
+            }
         }
 
         public int GetChunkVectorCount(int chunkIndex)

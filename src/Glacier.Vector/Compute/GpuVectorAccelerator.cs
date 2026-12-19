@@ -111,7 +111,7 @@ public static unsafe class GpuVectorAccelerator
         Int8 = 1
     }
 
-    private readonly record struct VramCacheKey(long StorageId, int ChunkIndex, GpuDataKind Kind, GpuBackendKind Backend);
+    private readonly record struct VramCacheKey(long StorageId, int ChunkIndex, GpuDataKind Kind, GpuBackendKind Backend, byte SubShard = 0);
 
     private sealed class VramCacheEntry
     {
@@ -127,6 +127,7 @@ public static unsafe class GpuVectorAccelerator
     private sealed class CudaExecutionSlot
     {
         public IntPtr Stream;
+        public bool HasPendingWork;
         public GpuBuffer<byte>? DQuery;
         public GpuBuffer<byte>? DScores;
         public GpuBuffer<byte>? DEphemeralDb;
@@ -138,6 +139,7 @@ public static unsafe class GpuVectorAccelerator
     private sealed class HipExecutionSlot
     {
         public IntPtr Stream;
+        public bool HasPendingWork;
         public GpuBuffer<byte>? DQuery;
         public GpuBuffer<byte>? DScores;
         public GpuBuffer<byte>? DEphemeralDb;
@@ -718,6 +720,11 @@ public static unsafe class GpuVectorAccelerator
 
     private static void ReleaseCudaSlot(CudaExecutionSlot slot)
     {
+        if (slot.HasPendingWork && slot.Stream != IntPtr.Zero)
+        {
+            try { DeviceSync.SynchronizeCuda(slot.Stream); } catch { }
+            slot.HasPendingWork = false;
+        }
         lock (s_cudaPoolLock)
         {
             s_freeCudaSlots.Push(slot);
@@ -764,6 +771,11 @@ public static unsafe class GpuVectorAccelerator
 
     private static void ReleaseHipSlot(HipExecutionSlot slot)
     {
+        if (slot.HasPendingWork && slot.Stream != IntPtr.Zero && s_amdEngine is not null)
+        {
+            try { DeviceSync.SynchronizeHip(slot.Stream, s_amdEngine.DeviceOrdinal); } catch { }
+            slot.HasPendingWork = false;
+        }
         lock (s_hipPoolLock)
         {
             s_freeHipSlots.Push(slot);
@@ -885,7 +897,8 @@ public static unsafe class GpuVectorAccelerator
         long storageVersion,
         GpuDataKind kind,
         out GpuBuffer<byte>? dbBuffer,
-        out VramCacheEntry? cacheEntry)
+        out VramCacheEntry? cacheEntry,
+        byte subShard = 0)
     {
         dbBuffer = null;
         cacheEntry = null;
@@ -913,7 +926,7 @@ public static unsafe class GpuVectorAccelerator
             return true;
         }
 
-        var key = new VramCacheKey(storageId, chunkIndex, kind, backend);
+        var key = new VramCacheKey(storageId, chunkIndex, kind, backend, subShard);
         List<GpuBuffer<byte>>? toFree = null;
 
         lock (s_cacheLock)
@@ -1299,7 +1312,8 @@ public static unsafe class GpuVectorAccelerator
         bool isL2Distance,
         long storageId,
         int chunkIndex,
-        long storageVersion)
+        long storageVersion,
+        byte subShard = 0)
     {
         if (!TryEnterNvidiaExecutionReadLock()) return false;
         try
@@ -1323,6 +1337,7 @@ public static unsafe class GpuVectorAccelerator
                 fixed (float* pDb = chunkVectors)
                 {
                     query.Slice(0, dimensions).CopyTo(MemoryMarshal.Cast<byte, float>(slot.HQueryPinned!.Span).Slice(0, dimensions));
+                    slot.HasPendingWork = true;
                     slot.DQuery!.CopyFromHost(slot.HQueryPinned.ReadOnlySpan.Slice(0, (int)bytesQuery), dstElementOffset: 0, stream: slot.Stream);
 
                     if (!AcquireOrUploadDbBuffer(
@@ -1339,7 +1354,8 @@ public static unsafe class GpuVectorAccelerator
                         storageVersion,
                         GpuDataKind.Fp32,
                         out GpuBuffer<byte>? dbBuffer,
-                        out cacheEntry) || dbBuffer is null)
+                        out cacheEntry,
+                        subShard) || dbBuffer is null)
                     {
                         return false;
                     }
@@ -1379,6 +1395,7 @@ public static unsafe class GpuVectorAccelerator
 
                     slot.DScores.CopyToHost(slot.HScoresPinned!.Span.Slice(0, (int)bytesScores), srcElementOffset: 0, stream: slot.Stream);
                     DeviceSync.SynchronizeCuda(slot.Stream);
+                    slot.HasPendingWork = false;
 
                     MemoryMarshal.Cast<byte, float>(slot.HScoresPinned.ReadOnlySpan.Slice(0, (int)bytesScores)).CopyTo(scores);
                     return true;
@@ -1409,10 +1426,11 @@ public static unsafe class GpuVectorAccelerator
         bool isL2Distance,
         long storageId,
         int chunkIndex,
-        long storageVersion)
+        long storageVersion,
+        byte subShard = 0)
     {
         if (EnsureHipInitialized() &&
-            ExecuteHipScan(query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion))
+            ExecuteHipScan(query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion, subShard))
         {
             return true;
         }
@@ -1429,7 +1447,8 @@ public static unsafe class GpuVectorAccelerator
         bool isL2Distance,
         long storageId,
         int chunkIndex,
-        long storageVersion)
+        long storageVersion,
+        byte subShard = 0)
     {
         if (!TryEnterHipExecutionReadLock()) return false;
         try
@@ -1452,6 +1471,7 @@ public static unsafe class GpuVectorAccelerator
                 fixed (float* pDb = chunkVectors)
                 {
                     query.Slice(0, dimensions).CopyTo(MemoryMarshal.Cast<byte, float>(slot.HQueryPinned!.Span).Slice(0, dimensions));
+                    slot.HasPendingWork = true;
                     slot.DQuery!.CopyFromHost(slot.HQueryPinned.ReadOnlySpan.Slice(0, (int)bytesQuery), dstElementOffset: 0, stream: slot.Stream);
 
                     if (!AcquireOrUploadDbBuffer(
@@ -1468,7 +1488,8 @@ public static unsafe class GpuVectorAccelerator
                         storageVersion,
                         GpuDataKind.Fp32,
                         out GpuBuffer<byte>? dbBuffer,
-                        out cacheEntry) || dbBuffer is null)
+                        out cacheEntry,
+                        subShard) || dbBuffer is null)
                     {
                         return false;
                     }
@@ -1509,6 +1530,7 @@ public static unsafe class GpuVectorAccelerator
 
                     slot.DScores.CopyToHost(slot.HScoresPinned!.Span.Slice(0, (int)bytesScores), srcElementOffset: 0, stream: slot.Stream);
                     DeviceSync.SynchronizeHip(slot.Stream, s_amdEngine.DeviceOrdinal);
+                    slot.HasPendingWork = false;
 
                     MemoryMarshal.Cast<byte, float>(slot.HScoresPinned.ReadOnlySpan.Slice(0, (int)bytesScores)).CopyTo(scores);
                     return true;
@@ -1657,7 +1679,8 @@ public static unsafe class GpuVectorAccelerator
 
         int nvCount = Math.Clamp((int)(vectorCount * 0.70), 1, vectorCount - 1);
         int amdCount = vectorCount - nvCount;
-        int splitChunkKey = chunkIndex + 100_000;
+        int nvFloats = checked((int)((long)nvCount * dimensions));
+        int amdFloats = checked((int)((long)amdCount * dimensions));
 
         fixed (float* pQ = query)
         fixed (float* pDb = chunkVectors)
@@ -1674,28 +1697,30 @@ public static unsafe class GpuVectorAccelerator
             {
                 nvOk = ExecuteNvidiaScan(
                     new ReadOnlySpan<float>(qPtr, dimensions),
-                    new ReadOnlySpan<float>(dbPtr, nvCount * dimensions),
+                    new ReadOnlySpan<float>(dbPtr, nvFloats),
                     new Span<float>(scoresPtr, nvCount),
                     nvCount,
                     dimensions,
                     isL2Distance,
                     storageId,
-                    splitChunkKey,
-                    storageVersion);
+                    chunkIndex,
+                    storageVersion,
+                    subShard: 1);
             });
 
             Task tAmd = Task.Run(() =>
             {
                 amdOk = ExecuteAmdScan(
                     new ReadOnlySpan<float>(qPtr, dimensions),
-                    new ReadOnlySpan<float>(dbPtr + (long)nvCount * dimensions, amdCount * dimensions),
+                    new ReadOnlySpan<float>(dbPtr + nvFloats, amdFloats),
                     new Span<float>(scoresPtr + nvCount, amdCount),
                     amdCount,
                     dimensions,
                     isL2Distance,
                     storageId,
-                    splitChunkKey + 1,
-                    storageVersion);
+                    chunkIndex,
+                    storageVersion,
+                    subShard: 2);
             });
 
             Task.WaitAll(tNv, tAmd);
@@ -1705,7 +1730,7 @@ public static unsafe class GpuVectorAccelerator
             {
                 return ExecuteNvidiaScan(
                     query,
-                    chunkVectors.Slice(nvCount * dimensions, amdCount * dimensions),
+                    chunkVectors.Slice(nvFloats, amdFloats),
                     scores.Slice(nvCount, amdCount),
                     amdCount,
                     dimensions,
@@ -1718,7 +1743,7 @@ public static unsafe class GpuVectorAccelerator
             {
                 return ExecuteAmdScan(
                     query,
-                    chunkVectors.Slice(0, nvCount * dimensions),
+                    chunkVectors.Slice(0, nvFloats),
                     scores.Slice(0, nvCount),
                     nvCount,
                     dimensions,
@@ -1811,7 +1836,7 @@ public static unsafe class GpuVectorAccelerator
         }
 
         ExecuteCpuInt8Scan(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions);
-        return target == GpuTarget.Cpu || target == GpuTarget.Auto;
+        return target == GpuTarget.Cpu;
     }
 
     private static bool ExecuteNvidiaInt8Scan(
@@ -1824,7 +1849,8 @@ public static unsafe class GpuVectorAccelerator
         int dimensions,
         long storageId,
         int chunkIndex,
-        long storageVersion)
+        long storageVersion,
+        byte subShard = 0)
     {
         if (!TryEnterNvidiaExecutionReadLock()) return false;
         try
@@ -1848,6 +1874,7 @@ public static unsafe class GpuVectorAccelerator
                 fixed (sbyte* pDb = chunkVectors)
                 {
                     MemoryMarshal.AsBytes(query.Slice(0, dimensions)).CopyTo(slot.HQueryPinned!.Span.Slice(0, (int)bytesQuery));
+                    slot.HasPendingWork = true;
                     slot.DQuery!.CopyFromHost(slot.HQueryPinned.ReadOnlySpan.Slice(0, (int)bytesQuery), dstElementOffset: 0, stream: slot.Stream);
 
                     if (!AcquireOrUploadDbBuffer(
@@ -1864,7 +1891,8 @@ public static unsafe class GpuVectorAccelerator
                         storageVersion,
                         GpuDataKind.Int8,
                         out GpuBuffer<byte>? dbBuffer,
-                        out cacheEntry) || dbBuffer is null)
+                        out cacheEntry,
+                        subShard) || dbBuffer is null)
                     {
                         return false;
                     }
@@ -1899,6 +1927,7 @@ public static unsafe class GpuVectorAccelerator
 
                     slot.DScores.CopyToHost(slot.HScoresPinned!.Span.Slice(0, (int)bytesScores), srcElementOffset: 0, stream: slot.Stream);
                     DeviceSync.SynchronizeCuda(slot.Stream);
+                    slot.HasPendingWork = false;
 
                     MemoryMarshal.Cast<byte, float>(slot.HScoresPinned.ReadOnlySpan.Slice(0, (int)bytesScores)).CopyTo(scores);
                     return true;
@@ -1930,10 +1959,11 @@ public static unsafe class GpuVectorAccelerator
         int dimensions,
         long storageId,
         int chunkIndex,
-        long storageVersion)
+        long storageVersion,
+        byte subShard = 0)
     {
         if (EnsureHipInitialized() &&
-            ExecuteHipInt8Scan(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion))
+            ExecuteHipInt8Scan(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion, subShard))
         {
             return true;
         }
@@ -1951,7 +1981,8 @@ public static unsafe class GpuVectorAccelerator
         int dimensions,
         long storageId,
         int chunkIndex,
-        long storageVersion)
+        long storageVersion,
+        byte subShard = 0)
     {
         if (!TryEnterHipExecutionReadLock()) return false;
         try
@@ -1974,6 +2005,7 @@ public static unsafe class GpuVectorAccelerator
                 fixed (sbyte* pDb = chunkVectors)
                 {
                     MemoryMarshal.AsBytes(query.Slice(0, dimensions)).CopyTo(slot.HQueryPinned!.Span.Slice(0, (int)bytesQuery));
+                    slot.HasPendingWork = true;
                     slot.DQuery!.CopyFromHost(slot.HQueryPinned.ReadOnlySpan.Slice(0, (int)bytesQuery), dstElementOffset: 0, stream: slot.Stream);
 
                     if (!AcquireOrUploadDbBuffer(
@@ -1990,7 +2022,8 @@ public static unsafe class GpuVectorAccelerator
                         storageVersion,
                         GpuDataKind.Int8,
                         out GpuBuffer<byte>? dbBuffer,
-                        out cacheEntry) || dbBuffer is null)
+                        out cacheEntry,
+                        subShard) || dbBuffer is null)
                     {
                         return false;
                     }
@@ -2025,6 +2058,7 @@ public static unsafe class GpuVectorAccelerator
 
                     slot.DScores.CopyToHost(slot.HScoresPinned!.Span.Slice(0, (int)bytesScores), srcElementOffset: 0, stream: slot.Stream);
                     DeviceSync.SynchronizeHip(slot.Stream, s_amdEngine.DeviceOrdinal);
+                    slot.HasPendingWork = false;
 
                     MemoryMarshal.Cast<byte, float>(slot.HScoresPinned.ReadOnlySpan.Slice(0, (int)bytesScores)).CopyTo(scores);
                     return true;
@@ -2175,7 +2209,8 @@ public static unsafe class GpuVectorAccelerator
 
         int nvCount = Math.Clamp((int)(vectorCount * 0.70), 1, vectorCount - 1);
         int amdCount = vectorCount - nvCount;
-        int splitChunkKey = chunkIndex + 100_000;
+        int nvBytes = checked((int)((long)nvCount * dimensions));
+        int amdBytes = checked((int)((long)amdCount * dimensions));
 
         fixed (sbyte* pQ = query)
         fixed (sbyte* pDb = chunkVectors)
@@ -2193,14 +2228,15 @@ public static unsafe class GpuVectorAccelerator
                 nvOk = ExecuteNvidiaInt8Scan(
                     new ReadOnlySpan<sbyte>(qPtr, dimensions),
                     queryScale,
-                    new ReadOnlySpan<sbyte>(dbPtr, nvCount * dimensions),
+                    new ReadOnlySpan<sbyte>(dbPtr, nvBytes),
                     dbScale,
                     new Span<float>(scoresPtr, nvCount),
                     nvCount,
                     dimensions,
                     storageId,
-                    splitChunkKey,
-                    storageVersion);
+                    chunkIndex,
+                    storageVersion,
+                    subShard: 1);
             });
 
             Task tAmd = Task.Run(() =>
@@ -2208,22 +2244,23 @@ public static unsafe class GpuVectorAccelerator
                 amdOk = ExecuteAmdInt8Scan(
                     new ReadOnlySpan<sbyte>(qPtr, dimensions),
                     queryScale,
-                    new ReadOnlySpan<sbyte>(dbPtr + (long)nvCount * dimensions, amdCount * dimensions),
+                    new ReadOnlySpan<sbyte>(dbPtr + nvBytes, amdBytes),
                     dbScale,
                     new Span<float>(scoresPtr + nvCount, amdCount),
                     amdCount,
                     dimensions,
                     storageId,
-                    splitChunkKey + 1,
-                    storageVersion);
+                    chunkIndex,
+                    storageVersion,
+                    subShard: 2);
             });
 
             Task.WaitAll(tNv, tAmd);
             if (nvOk && amdOk) return true;
             if (nvOk && !amdOk)
-                return ExecuteNvidiaInt8Scan(query, queryScale, chunkVectors.Slice(nvCount * dimensions, amdCount * dimensions), dbScale, scores.Slice(nvCount, amdCount), amdCount, dimensions, 0, 0, 0);
+                return ExecuteNvidiaInt8Scan(query, queryScale, chunkVectors.Slice(nvBytes, amdBytes), dbScale, scores.Slice(nvCount, amdCount), amdCount, dimensions, 0, 0, 0);
             if (!nvOk && amdOk)
-                return ExecuteAmdInt8Scan(query, queryScale, chunkVectors.Slice(0, nvCount * dimensions), dbScale, scores.Slice(0, nvCount), nvCount, dimensions, 0, 0, 0);
+                return ExecuteAmdInt8Scan(query, queryScale, chunkVectors.Slice(0, nvBytes), dbScale, scores.Slice(0, nvCount), nvCount, dimensions, 0, 0, 0);
             return false;
         }
     }
@@ -2311,6 +2348,7 @@ public static unsafe class GpuVectorAccelerator
                 fixed (float* pDb = chunkVectors)
                 {
                     queries.Slice(0, checked(batchSize * dimensions)).CopyTo(MemoryMarshal.Cast<byte, float>(slot.HQueryPinned!.Span).Slice(0, checked(batchSize * dimensions)));
+                    slot.HasPendingWork = true;
                     slot.DQuery!.CopyFromHost(slot.HQueryPinned.ReadOnlySpan.Slice(0, (int)bytesQuery), dstElementOffset: 0, stream: slot.Stream);
 
                     if (!AcquireOrUploadDbBuffer(
@@ -2327,7 +2365,8 @@ public static unsafe class GpuVectorAccelerator
                         storageVersion,
                         GpuDataKind.Fp32,
                         out GpuBuffer<byte>? dbBuffer,
-                        out cacheEntry) || dbBuffer is null)
+                        out cacheEntry,
+                        subShard: 0) || dbBuffer is null)
                     {
                         return false;
                     }
@@ -2363,6 +2402,7 @@ public static unsafe class GpuVectorAccelerator
 
                     slot.DScores.CopyToHost(slot.HScoresPinned!.Span.Slice(0, (int)bytesScores), srcElementOffset: 0, stream: slot.Stream);
                     DeviceSync.SynchronizeCuda(slot.Stream);
+                    slot.HasPendingWork = false;
 
                     MemoryMarshal.Cast<byte, float>(slot.HScoresPinned.ReadOnlySpan.Slice(0, (int)bytesScores)).CopyTo(scoreMatrix);
                     return true;
@@ -2434,6 +2474,7 @@ public static unsafe class GpuVectorAccelerator
                 fixed (float* pDb = chunkVectors)
                 {
                     queries.Slice(0, checked(batchSize * dimensions)).CopyTo(MemoryMarshal.Cast<byte, float>(slot.HQueryPinned!.Span).Slice(0, checked(batchSize * dimensions)));
+                    slot.HasPendingWork = true;
                     slot.DQuery!.CopyFromHost(slot.HQueryPinned.ReadOnlySpan.Slice(0, (int)bytesQuery), dstElementOffset: 0, stream: slot.Stream);
 
                     if (!AcquireOrUploadDbBuffer(
@@ -2450,7 +2491,8 @@ public static unsafe class GpuVectorAccelerator
                         storageVersion,
                         GpuDataKind.Fp32,
                         out GpuBuffer<byte>? dbBuffer,
-                        out cacheEntry) || dbBuffer is null)
+                        out cacheEntry,
+                        subShard: 0) || dbBuffer is null)
                     {
                         return false;
                     }
@@ -2484,6 +2526,7 @@ public static unsafe class GpuVectorAccelerator
 
                     slot.DScores.CopyToHost(slot.HScoresPinned!.Span.Slice(0, (int)bytesScores), srcElementOffset: 0, stream: slot.Stream);
                     DeviceSync.SynchronizeHip(slot.Stream, s_amdEngine.DeviceOrdinal);
+                    slot.HasPendingWork = false;
 
                     MemoryMarshal.Cast<byte, float>(slot.HScoresPinned.ReadOnlySpan.Slice(0, (int)bytesScores)).CopyTo(scoreMatrix);
                     return true;
@@ -2751,7 +2794,7 @@ public static unsafe class GpuVectorAccelerator
 
         // Multi-threaded SIMD CPU execution for GpuTarget.Cpu and GpuTarget.Auto fallback
         ExecuteCpuBatchScan(chunkVectors, queries, scoreMatrix, vectorCount, dimensions, batchSize);
-        return target == GpuTarget.Cpu || target == GpuTarget.Auto;
+        return target == GpuTarget.Cpu;
     }
 
     private static void ExecuteCpuBatchScan(

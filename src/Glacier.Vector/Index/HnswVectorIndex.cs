@@ -573,6 +573,255 @@ public sealed unsafe class HnswVectorIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// ACORN-style 2-hop predicate-aware filtered HNSW search using a precomputed allowed bitmask.
+    /// During layer-0 expansion, when a 1-hop neighbor fails the filter, its 2-hop neighbors are
+    /// probed directly so sparse predicate subgraphs stay navigable without bloating the candidate heap.
+    /// Falls back to an exact filtered scan if fewer than <paramref name="topK"/> matches are discovered.
+    /// </summary>
+    public SearchResult[] SearchFilteredAcorn(
+        ReadOnlySpan<float> query,
+        int topK,
+        ReadOnlySpan<ulong> allowedBitmask,
+        int efSearch = 64)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        if (query.Length != Dimensions)
+            throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+        if (topK <= 0 || allowedBitmask.IsEmpty) return Array.Empty<SearchResult>();
+
+        EnterReadLockSafe();
+        try
+        {
+            int total = _storage.Count;
+            if (total == 0) return Array.Empty<SearchResult>();
+
+            int matchCount = FilteredSearchHelper.CountSetBits(allowedBitmask, total);
+            if (matchCount == 0) return Array.Empty<SearchResult>();
+
+            var results = new SearchResult[Math.Min(topK, matchCount)];
+            if (_enterNodeId != -1 && matchCount > topK)
+            {
+                int adaptedEf = Math.Min(total, Math.Max(efSearch, topK * 4));
+                int written = SearchAcornLocked(query, results.AsSpan(), adaptedEf, allowedBitmask, predicate: null);
+                if (written >= results.Length) return results;
+            }
+
+            int exactWritten = ExactFilteredScanLocked(query, results.AsSpan(), allowedBitmask, predicate: null);
+            if (exactWritten < results.Length) Array.Resize(ref results, exactWritten);
+            return results;
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// ACORN-style 2-hop predicate-aware filtered HNSW search evaluating <paramref name="predicate"/>.
+    /// Expands 2-hop neighbors through predicate-failing bridge nodes on layer 0 to maintain connectivity
+    /// under selective filters, with exact filtered scan fallback if fewer than <paramref name="topK"/> matches are found.
+    /// </summary>
+    public SearchResult[] SearchFilteredAcorn(
+        ReadOnlySpan<float> query,
+        int topK,
+        VectorFilterPredicate predicate,
+        int efSearch = 64)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        ArgumentNullException.ThrowIfNull(predicate);
+        if (query.Length != Dimensions)
+            throw new ArgumentException($"Expected query dimension {Dimensions}, got {query.Length}");
+        if (topK <= 0) return Array.Empty<SearchResult>();
+
+        EnterReadLockSafe();
+        try
+        {
+            int total = _storage.Count;
+            int active = Math.Max(0, total - _tombstones.DeletedCount);
+            if (active == 0) return Array.Empty<SearchResult>();
+
+            var results = new SearchResult[Math.Min(topK, active)];
+            if (_enterNodeId != -1)
+            {
+                int adaptedEf = Math.Min(total, Math.Max(efSearch * 2, topK * 4));
+                int written = SearchAcornLocked(query, results.AsSpan(), adaptedEf, ReadOnlySpan<ulong>.Empty, predicate);
+                if (written >= results.Length) return results;
+            }
+
+            int exactWritten = ExactFilteredScanLocked(query, results.AsSpan(), ReadOnlySpan<ulong>.Empty, predicate);
+            if (exactWritten < results.Length) Array.Resize(ref results, exactWritten);
+            return results;
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+    }
+
+    private int SearchAcornLocked(
+        ReadOnlySpan<float> query,
+        Span<SearchResult> destination,
+        int efSearch,
+        ReadOnlySpan<ulong> allowedBitmask,
+        VectorFilterPredicate? predicate)
+    {
+        int total = _storage.Count;
+        if (total == 0 || _enterNodeId == -1) return 0;
+
+        var scratch = GetScratch();
+        if (!_isZeroCopyStorage) scratch.EnsureVectorBuffers(Dimensions);
+
+        int dims = Dimensions;
+        float[]? singleChunk = null;
+        if (_storage is InMemoryVectorStorage inMem)
+            inMem.TryGetSingleChunkArray(out singleChunk, out _);
+
+        fixed (float* pFlat = singleChunk)
+        {
+            int currObj = _enterNodeId;
+            float currDist = ComputeDistance(query, pFlat != null
+                ? new ReadOnlySpan<float>(pFlat + (nint)currObj * dims, dims)
+                : ReadVectorInto(currObj, scratch.VecBufA));
+
+            // Greedy descent on upper layers (unfiltered bridge traversal).
+            for (int lc = _maxLayer; lc > 0; lc--)
+            {
+                bool changed = true;
+                while (changed)
+                {
+                    changed = false;
+                    ReadOnlySpan<int> neighbors = GetNeighbors(currObj, lc);
+                    for (int n = 0; n < neighbors.Length; n++)
+                    {
+                        int e = neighbors[n];
+                        if (e == -1) break;
+                        float d = ComputeDistance(query, pFlat != null
+                            ? new ReadOnlySpan<float>(pFlat + (nint)e * dims, dims)
+                            : ReadVectorInto(e, scratch.VecBufA));
+                        if (d < currDist)
+                        {
+                            currDist = d;
+                            currObj = e;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // ACORN 2-hop predicate-aware expansion on layer 0.
+            int ef = Math.Max(efSearch, destination.Length);
+            scratch.EnsureCapacity(total, ef);
+            uint tag = ++scratch.CurrentTag;
+            if (tag == 0)
+            {
+                Array.Clear(scratch.VisitedTags, 0, scratch.VisitedTags.Length);
+                tag = ++scratch.CurrentTag;
+            }
+
+            ref var candidates = ref scratch.Candidates;
+            ref var results = ref scratch.Results;
+            candidates.Clear();
+            results.Clear();
+
+            bool checkDeleted = _tombstones.HasAnyDeleted;
+            bool hasBitmask = !allowedBitmask.IsEmpty;
+            bool hasPred = predicate is not null;
+            int metaCount = _metadata.Count;
+            int[] layer0 = _layer0Edges;
+            int m0 = _m0;
+
+            fixed (uint* pVisited = scratch.VisitedTags)
+            {
+                pVisited[currObj] = tag;
+                candidates.Enqueue(currObj, currDist);
+                bool enterMatch = (!checkDeleted || !_tombstones.IsDeleted(currObj))
+                    && (!hasBitmask || FilteredSearchHelper.IsBitSet(allowedBitmask, currObj))
+                    && (!hasPred || predicate!(currObj, currObj < metaCount ? _metadata[currObj] : string.Empty));
+                if (enterMatch) results.Enqueue(currObj, currDist);
+                float worstDist = enterMatch ? currDist : float.MaxValue;
+                int traversed = 1;
+                int maxBridgeExpansions = Math.Max(ef * 8, 256);
+
+                while (candidates.Count > 0)
+                {
+                    candidates.TryDequeue(out int c, out float dC);
+                    if (results.Count >= ef && dC > worstDist) break;
+                    if (traversed > maxBridgeExpansions && results.Count == 0) break;
+
+                    ReadOnlySpan<int> neighbors = new ReadOnlySpan<int>(layer0, c * m0, m0);
+                    for (int n = 0; n < neighbors.Length; n++)
+                    {
+                        int e = neighbors[n];
+                        if (e == -1) break;
+                        if (pVisited[e] == tag) continue;
+                        pVisited[e] = tag;
+
+                        bool eMatches = (!checkDeleted || !_tombstones.IsDeleted(e))
+                            && (!hasBitmask || FilteredSearchHelper.IsBitSet(allowedBitmask, e))
+                            && (!hasPred || predicate!(e, e < metaCount ? _metadata[e] : string.Empty));
+                        if (eMatches)
+                        {
+                            float dE = ComputeDistance(query, pFlat != null
+                                ? new ReadOnlySpan<float>(pFlat + (nint)e * dims, dims)
+                                : ReadVectorInto(e, scratch.VecBufA));
+                            if (dE < worstDist || results.Count < ef)
+                            {
+                                candidates.Enqueue(e, dE);
+                                results.Enqueue(e, dE);
+                                if (results.Count > ef) results.TryDequeue(out _, out _);
+                                if (results.Count >= ef) results.Peek(out _, out worstDist);
+                                traversed++;
+                            }
+                        }
+                        else
+                        {
+                            // 2-hop ACORN expansion through non-matching 1-hop neighbor e.
+                            ReadOnlySpan<int> hop2 = new ReadOnlySpan<int>(layer0, e * m0, m0);
+                            for (int h = 0; h < hop2.Length; h++)
+                            {
+                                int f = hop2[h];
+                                if (f == -1) break;
+                                if (pVisited[f] == tag) continue;
+                                pVisited[f] = tag;
+                                bool fMatches = (!checkDeleted || !_tombstones.IsDeleted(f))
+                                    && (!hasBitmask || FilteredSearchHelper.IsBitSet(allowedBitmask, f))
+                                    && (!hasPred || predicate!(f, f < metaCount ? _metadata[f] : string.Empty));
+                                if (!fMatches) continue;
+
+                                float dF = ComputeDistance(query, pFlat != null
+                                    ? new ReadOnlySpan<float>(pFlat + (nint)f * dims, dims)
+                                    : ReadVectorInto(f, scratch.VecBufA));
+                                if (dF < worstDist || results.Count < ef)
+                                {
+                                    candidates.Enqueue(f, dF);
+                                    results.Enqueue(f, dF);
+                                    if (results.Count > ef) results.TryDequeue(out _, out _);
+                                    if (results.Count >= ef) results.Peek(out _, out worstDist);
+                                    traversed++;
+                                }
+                            }
+                            traversed++;
+                        }
+                    }
+                }
+            }
+
+            int found = results.Count;
+            while (results.Count > destination.Length)
+                results.TryDequeue(out _, out _);
+
+            int written = results.Count;
+            for (int i = written - 1; i >= 0; i--)
+            {
+                results.TryDequeue(out int id, out float dist);
+                string meta = id < metaCount ? _metadata[id] : string.Empty;
+                destination[i] = new SearchResult(id, 1.0f - dist, meta);
+            }
+            return Math.Min(found, written);
+        }
+    }
+
     private int ExactFilteredScanLocked(
         ReadOnlySpan<float> query,
         Span<SearchResult> destination,
@@ -963,7 +1212,17 @@ public sealed unsafe class HnswVectorIndex : IDisposable
     /// and atomically swaps internal graph and storage references.
     /// Returns an ID map where <c>map[oldId]</c> is the new dense ID or <c>-1</c> if deleted.
     /// </summary>
+    private readonly Lock _compactLock = new();
+
     public int[] Compact()
+    {
+        lock (_compactLock)
+        {
+            return CompactCore();
+        }
+    }
+
+    private int[] CompactCore()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 

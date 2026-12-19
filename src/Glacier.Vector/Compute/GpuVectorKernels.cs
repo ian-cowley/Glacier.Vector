@@ -40,12 +40,11 @@ internal static class GpuVectorKernels
 	mov.u32 	%r26, %ctaid.x;
 	mov.u32 	%r27, %ntid.x;
 	mov.u32 	%r28, %tid.x;
-	mad.lo.s32 	%r1, %r27, %r26, %r28;
-	setp.ge.s32 	%p1, %r1, %r25;
+	mad.lo.u32 	%r1, %r27, %r26, %r28;
+	setp.ge.u32 	%p1, %r1, %r25;
 	@%p1 bra 	$L__BB0_16;
 
-	mul.lo.s32 	%r30, %r1, %r24;
-	cvt.s64.s32 	%rd3, %r30;
+	mul.wide.u32 	%rd3, %r1, %r24;
 	setp.lt.s32 	%p2, %r24, 4;
 	mov.u32 	%r45, 0;
 	mov.f32 	%f134, 0f00000000;
@@ -266,17 +265,15 @@ $L__BB0_16:
 	mov.u32 	%r28, %ctaid.x;
 	mov.u32 	%r29, %ntid.x;
 	mov.u32 	%r30, %tid.x;
-	mad.lo.s32 	%r1, %r29, %r28, %r30;
-	setp.ge.s32 	%p1, %r1, %r27;
+	mad.lo.u32 	%r1, %r29, %r28, %r30;
+	setp.ge.u32 	%p1, %r1, %r27;
 	mov.u32 	%r2, %ctaid.y;
-	setp.ge.s32 	%p2, %r2, %r26;
+	setp.ge.u32 	%p2, %r2, %r26;
 	or.pred  	%p3, %p1, %p2;
 	@%p3 bra 	$L__BB1_16;
 
-	mul.lo.s32 	%r32, %r2, %r25;
-	cvt.s64.s32 	%rd3, %r32;
-	mul.lo.s32 	%r33, %r1, %r25;
-	cvt.s64.s32 	%rd4, %r33;
+	mul.wide.u32 	%rd3, %r2, %r25;
+	mul.wide.u32 	%rd4, %r1, %r25;
 	setp.lt.s32 	%p4, %r25, 4;
 	mov.u32 	%r49, 0;
 	mov.f32 	%f134, 0f00000000;
@@ -464,10 +461,12 @@ $L__BB1_14:
 	@%p13 bra 	$L__BB1_14;
 
 $L__BB1_15:
-	mad.lo.s32 	%r42, %r1, %r26, %r2;
+	mul.wide.u32 	%rd52, %r1, %r26;
+	cvt.u64.u32 	%rd53, %r2;
+	add.u64 	%rd52, %rd52, %rd53;
+	shl.b64 	%rd52, %rd52, 2;
 	cvta.to.global.u64 	%rd51, %rd31;
-	mul.wide.s32 	%rd52, %r42, 4;
-	add.s64 	%rd53, %rd51, %rd52;
+	add.u64 	%rd53, %rd51, %rd52;
 	st.global.f32 	[%rd53], %f142;
 
 $L__BB1_16:
@@ -499,12 +498,11 @@ $L__BB1_16:
 	mov.u32 	%r26, %ctaid.x;
 	mov.u32 	%r27, %ntid.x;
 	mov.u32 	%r28, %tid.x;
-	mad.lo.s32 	%r1, %r27, %r26, %r28;
-	setp.ge.s32 	%p1, %r1, %r25;
+	mad.lo.u32 	%r1, %r27, %r26, %r28;
+	setp.ge.u32 	%p1, %r1, %r25;
 	@%p1 bra 	$L__BB2_16;
 
-	mul.lo.s32 	%r30, %r1, %r24;
-	cvt.s64.s32 	%rd3, %r30;
+	mul.wide.u32 	%rd3, %r1, %r24;
 	setp.lt.s32 	%p2, %r24, 4;
 	mov.u32 	%r45, 0;
 	mov.f32 	%f159, 0f00000000;
