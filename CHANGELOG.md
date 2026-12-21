@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.0 (2026-12-21)
+
+- **Apple Silicon Metal 4 Backend:** Added `MetalVectorBackend.cs` and MSL vector scan kernels, wired into `GpuVectorAccelerator.cs` and `GpuTarget.cs`, with `MetalVectorTests.cs`.
+- **Naming & Tests:** Updated `Glacier.Strix` reference in `CsvSvdMipsIndex.cs` to `Glacier.Engine`. Added `CsCheckSimdVectorPropertyTests.cs` (SIMD distance, FWHT, and FastScan property tests) since `v2.0.0`.
+- **NuGet Dependency Bump:** `Glacier.Gpu` `2.0.0 -> 2.1.0` (`Glacier.Vector.Host` also bumped to `2.1.0`; expected MCP server version test updated in `VectorHostTests.cs`).
+- **Verified Apple M6 Benchmarks** (`MTLGPUFamilyApple11`, `macOS 27.3.0`, `.NET 10.0.16`, Release, cached UMA `N=32768,D=128`, `DOTNET_GCHeapHardLimit=0x200000000`):
+  - `dot_scan_fp32_public` (auto split-K): `143.97 M vec/s` (`73.71 GB/s`, median `0.2276 ms`).
+  - `dot_scan_splitk_fp32` / `dot_scan_nosplitk_fp32`: `143.19 M vec/s` (`73.31 GB/s`, median `0.2288 ms`) / `136.88 M vec/s` (`70.08 GB/s`, median `0.2394 ms`).
+  - `l2_scan_fp32` (split-K): `148.34 M vec/s` (`75.95 GB/s`, median `0.2209 ms`).
+  - `int8_dot_scan`: `204.03 M vec/s` (`26.12 GB/s`, median `0.1606 ms`).
+
 ## v2.0.0
 
 - **Heterogeneous GPU Compute (`Glacier.Gpu v2.0.0`):** Upgraded `Glacier.Gpu` to `2.0.0` and refactored `GpuVectorAccelerator` to use `PinnedHostBuffer<T>`, `GpuBuffer<T>`, `GpuBufferPool<T>`, `DeviceSync`, and `HsacoBundle`. Added native AMD ROCm/HIP (`glacier_vector_kernels.hsaco` multi-arch COv5 bundle including `gfx1150`) and universal Vulkan SPIR-V 1.3 (`VulkanVectorShaders`) execution for FP32 Dot, FP32 L2, INT8, and Batch scans, plus `GpuTarget.Vulkan` and `GpuTarget.DualGpu` workload splitting (eliminating `NotSupportedException` for `Amd` and `DualGpu`).
