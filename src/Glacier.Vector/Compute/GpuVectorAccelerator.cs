@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -235,16 +236,102 @@ public static unsafe class GpuVectorAccelerator
     public static bool IsVulkanAvailable => EnsureVulkanInitialized();
 
     /// <summary>
+    /// Gets whether an Apple Silicon Metal compute backend is initialized and available (macOS only).
+    /// </summary>
+    public static bool IsMetalAvailable => OperatingSystem.IsMacOS() && IsMetalAvailableMacOS();
+
+    /// <summary>
     /// Gets whether an AMD GPU compute backend (ROCm/HIP COv5 HSACO or AMD Vulkan compute) is available.
     /// </summary>
     public static bool IsAmdAvailable => EnsureHipInitialized() || (EnsureVulkanInitialized() && s_vkAmd is not null);
 
-    public static bool IsGpuAvailable => IsNvidiaAvailable || IsAmdAvailable || IsVulkanAvailable;
+    public static bool IsGpuAvailable => OperatingSystem.IsMacOS()
+        ? (IsMetalAvailable || IsVulkanAvailable)
+        : (IsNvidiaAvailable || IsAmdAvailable || IsVulkanAvailable);
+
+    [SupportedOSPlatform("macos")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsMetalAvailableMacOS() => MetalVectorBackend.IsAvailable;
+
+    [SupportedOSPlatform("macos")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ReleaseMetalResourcesMacOS() => MetalVectorBackend.ReleaseResources();
+
+    [SupportedOSPlatform("macos")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ExecuteMetalScanMacOS(
+        ReadOnlySpan<float> query,
+        ReadOnlySpan<float> chunkVectors,
+        Span<float> scores,
+        int vectorCount,
+        int dimensions,
+        bool isL2Distance,
+        long storageId,
+        int chunkIndex,
+        long storageVersion)
+        => MetalVectorBackend.ScanFp32(
+            query,
+            chunkVectors,
+            scores,
+            vectorCount,
+            dimensions,
+            isL2Distance,
+            useSplitK: dimensions >= 64,
+            storageId,
+            chunkIndex,
+            storageVersion);
+
+    [SupportedOSPlatform("macos")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ExecuteMetalInt8ScanMacOS(
+        ReadOnlySpan<sbyte> query,
+        float queryScale,
+        ReadOnlySpan<sbyte> chunkVectors,
+        float dbScale,
+        Span<float> scores,
+        int vectorCount,
+        int dimensions,
+        long storageId,
+        int chunkIndex,
+        long storageVersion)
+        => MetalVectorBackend.ScanInt8(
+            query,
+            queryScale,
+            chunkVectors,
+            dbScale,
+            scores,
+            vectorCount,
+            dimensions,
+            storageId,
+            chunkIndex,
+            storageVersion);
+
+    [SupportedOSPlatform("macos")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool ExecuteMetalBatchScanMacOS(
+        ReadOnlySpan<float> queries,
+        ReadOnlySpan<float> chunkVectors,
+        Span<float> scoreMatrix,
+        int vectorCount,
+        int dimensions,
+        int batchSize,
+        long storageId,
+        long storageVersion)
+        => MetalVectorBackend.BatchScanFp32(
+            queries,
+            chunkVectors,
+            scoreMatrix,
+            vectorCount,
+            dimensions,
+            batchSize,
+            storageId,
+            storageVersion);
 
     #region Driver Initialization & Cleanup
 
     private static bool EnsureNvidiaInitialized()
     {
+        if (OperatingSystem.IsMacOS()) return false;
         if (Volatile.Read(ref s_nvidiaInitialized)) return Volatile.Read(ref s_nvidiaAvailable);
         lock (s_initLock)
         {
@@ -359,6 +446,7 @@ public static unsafe class GpuVectorAccelerator
 
     private static bool EnsureHipInitialized()
     {
+        if (OperatingSystem.IsMacOS()) return false;
         if (Volatile.Read(ref s_hipInitialized)) return Volatile.Read(ref s_hipAvailable);
         lock (s_amdInitLock)
         {
@@ -637,6 +725,11 @@ public static unsafe class GpuVectorAccelerator
                     RollbackVulkanInit();
                     Volatile.Write(ref s_vkAvailable, false);
                     Volatile.Write(ref s_vkInitialized, false);
+                }
+
+                if (OperatingSystem.IsMacOS())
+                {
+                    ReleaseMetalResourcesMacOS();
                 }
             }
         }
@@ -1230,12 +1323,20 @@ public static unsafe class GpuVectorAccelerator
             case GpuTarget.Vulkan:
                 return ExecuteVulkanScan(amdOnly: false, query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion);
 
+            case GpuTarget.Metal:
+                return OperatingSystem.IsMacOS() && ExecuteMetalScanMacOS(query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion);
+
             case GpuTarget.DualGpu:
                 return ExecuteDualGpuScan(query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion);
 
             case GpuTarget.Auto:
             default:
                 if (vectorCount < 5_000) return false;
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable &&
+                    ExecuteMetalScanMacOS(query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion))
+                {
+                    return true;
+                }
                 if (EnsureNvidiaInitialized() &&
                     ExecuteNvidiaScan(query, chunkVectors, scores, vectorCount, dimensions, isL2Distance, storageId, chunkIndex, storageVersion))
                 {
@@ -1807,12 +1908,20 @@ public static unsafe class GpuVectorAccelerator
             case GpuTarget.Vulkan:
                 return canUsePacked4 && ExecuteVulkanInt8Scan(amdOnly: false, query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion);
 
+            case GpuTarget.Metal:
+                return canUsePacked4 && OperatingSystem.IsMacOS() && ExecuteMetalInt8ScanMacOS(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion);
+
             case GpuTarget.DualGpu:
                 return canUsePacked4 && ExecuteDualGpuInt8Scan(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion);
 
             case GpuTarget.Auto:
                 if (canUsePacked4 && vectorCount >= 2_000)
                 {
+                    if (OperatingSystem.IsMacOS() && IsMetalAvailable &&
+                        ExecuteMetalInt8ScanMacOS(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion))
+                    {
+                        return true;
+                    }
                     if (IsNvidiaAvailable &&
                         ExecuteNvidiaInt8Scan(query, queryScale, chunkVectors, dbScale, scores, vectorCount, dimensions, storageId, chunkIndex, storageVersion))
                     {
@@ -2770,10 +2879,18 @@ public static unsafe class GpuVectorAccelerator
             case GpuTarget.Vulkan:
                 return ExecuteVulkanBatchScan(amdOnly: false, queries, chunkVectors, scoreMatrix, vectorCount, dimensions, batchSize, storageId, storageVersion);
 
+            case GpuTarget.Metal:
+                return OperatingSystem.IsMacOS() && ExecuteMetalBatchScanMacOS(queries, chunkVectors, scoreMatrix, vectorCount, dimensions, batchSize, storageId, storageVersion);
+
             case GpuTarget.DualGpu:
                 return ExecuteDualGpuBatchScan(queries, chunkVectors, scoreMatrix, vectorCount, dimensions, batchSize, storageId, storageVersion);
 
             case GpuTarget.Auto:
+                if (OperatingSystem.IsMacOS() && IsMetalAvailable &&
+                    ExecuteMetalBatchScanMacOS(queries, chunkVectors, scoreMatrix, vectorCount, dimensions, batchSize, storageId, storageVersion))
+                {
+                    return true;
+                }
                 if (IsNvidiaAvailable && ExecuteNvidiaBatchScan(queries, chunkVectors, scoreMatrix, vectorCount, dimensions, batchSize, storageId, storageVersion))
                 {
                     return true;

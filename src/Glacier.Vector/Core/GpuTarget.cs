@@ -6,7 +6,7 @@ namespace Glacier.Vector.Core;
 public enum GpuTarget
 {
     /// <summary>
-    /// Automatically selects the best available hardware (NVIDIA RTX 4060 dGPU, AMD Radeon 890M APU, or SIMD CPU).
+    /// Automatically selects the best available hardware (Apple Metal on macOS, NVIDIA RTX dGPU, AMD Radeon APU, Vulkan, or SIMD CPU).
     /// </summary>
     Auto = 0,
 
@@ -33,5 +33,10 @@ public enum GpuTarget
     /// <summary>
     /// Targets universal Vulkan compute acceleration across AMD, NVIDIA, and Intel GPUs.
     /// </summary>
-    Vulkan = 5
+    Vulkan = 5,
+
+    /// <summary>
+    /// Targets bare-metal Apple Silicon Metal compute acceleration (macOS UMA).
+    /// </summary>
+    Metal = 6
 }
