@@ -34,7 +34,7 @@ public readonly record struct CsvSvdSearchStats(
 
 /// <summary>
 /// Exact Cauchy-Schwarz Variance-Reduced SVD (CSV-SVD) Branch-and-Bound Maximum Inner Product Search (MIPS) index.
-/// Adapted from Glacier.Strix <c>CsvSvdLmHead</c> (<c>csv_svd_lmhead.cpp</c> / <c>avx512_kernels.cpp</c>):
+/// Adapted from Glacier.Engine <c>CsvSvdLmHead</c> (<c>csv_svd_lmhead.cpp</c> / <c>avx512_kernels.cpp</c>):
 /// decomposes each vector into an r-dimensional SVD parallel component (quantized to INT8) plus a cluster-centered
 /// FP16 orthogonal residual with ceiling-rounded FP16 residual norms (<c>rho_i</c>, <c>delta_i</c>) so Cauchy-Schwarz
 /// upper bounds never round downward, mathematically certifying 100% exact top-k recall.
