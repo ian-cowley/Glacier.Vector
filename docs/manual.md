@@ -211,13 +211,14 @@ Additional helpers include `ApplyFwhtInPlace`, `ApplyRandomRotation`, `ApplyRand
 
 ---
 
-## 8. Heterogeneous GPU Acceleration (CUDA, AMD ROCm/HIP, Vulkan)
+## 8. Heterogeneous GPU Acceleration (CUDA, AMD ROCm/HIP, Vulkan, Apple Metal 4)
 
-`GpuVectorAccelerator` integrates `Glacier.Gpu v2.0.0` (`PinnedHostBuffer<T>`, `GpuBuffer<T>`, `GpuBufferPool<T>`, `DeviceSync`, `HsacoBundle`) across three hardware backends:
+`GpuVectorAccelerator` integrates `Glacier.Gpu v2.1.0` (`PinnedHostBuffer<T>`, `GpuBuffer<T>`, `GpuBufferPool<T>`, `DeviceSync`, `HsacoBundle`, `MetalDriver.NativeRuntime`) across four hardware backends:
 
 - **NVIDIA CUDA (`GpuTarget.Nvidia`):** Direct PTX/SASS execution via `nvcuda.dll` / `libcuda.so.1` (`SplitK-FP32` and `dp4a.s32.s32` INT8).
 - **AMD ROCm/HIP (`GpuTarget.Amd`):** Multi-arch Code Object V5 `glacier_vector_kernels.hsaco` (`gfx1100`, `gfx1150`, `gfx1200`, `gfx1201`, `gfx90a`, `gfx942`, `gfx950`) via `AmdRdnaEngine`, falling back to AMD Vulkan compute if HIP is unavailable.
 - **Universal Vulkan (`GpuTarget.Vulkan`):** Embedded SPIR-V 1.3 workgroup-cooperative shaders via `VulkanEngine`.
+- **Apple Silicon Metal 4 (`GpuTarget.Metal`):** Runtime-compiled MSL Split-K FP32, L2, and INT8 scan kernels over zero-copy `MTLResourceStorageModeShared` UMA buffers (`MetalVectorBackend`).
 - **Dual-GPU (`GpuTarget.DualGpu`):** Partitions large vector scans concurrently across NVIDIA and AMD GPUs when both are present.
 - **`ReleaseGpuResources()`:** Releases pooled buffers, pipelines, streams, and VRAM cache entries cleanly across all backends (also registered on `AppDomain.CurrentDomain.ProcessExit`).
 

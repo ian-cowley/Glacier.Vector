@@ -1,6 +1,6 @@
-# Tutorial 02: Glacier.Vector v2.0.0 Deep Dive
+# Tutorial 02: Glacier.Vector v2.1.0 Deep Dive
 
-`Glacier.Vector` `2.0.0` pairs zero-allocation graph indexes (`HnswVectorIndex`, `VamanaVectorIndex`) with certified exact branch-and-bound MIPS (`CsvSvdMipsIndex`), quantized 8x/32x storage (`Int4QuantizedIndex`, `IvfPqIndex`), and heterogeneous GPU scans via `Glacier.Gpu 2.0.0`. This guide walks through hot-path zero-alloc queries, filtered ANN with online `Compact()`, and quantization choices.
+`Glacier.Vector` `2.1.0` pairs zero-allocation graph indexes (`HnswVectorIndex`, `VamanaVectorIndex`) with certified exact branch-and-bound MIPS (`CsvSvdMipsIndex`), quantized 8x/32x storage (`Int4QuantizedIndex`, `IvfPqIndex`), and heterogeneous GPU scans via `Glacier.Gpu 2.1.0`. This guide walks through hot-path zero-alloc queries, filtered ANN with online `Compact()`, and quantization choices.
 
 ## 1. Zero-Allocation Graph Search (`HnswVectorIndex` & `VamanaVectorIndex`)
 

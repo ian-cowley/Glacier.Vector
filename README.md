@@ -10,9 +10,9 @@
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 [![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-06b6d4.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Vector` is an embedded vector similarity and quantization engine for `.NET 10+`. Instead of standing up an external vector service or marshaling float arrays across HTTP, you get exact scans, HNSW, Vamana/DiskANN, IVF-PQ, 4-bit INT4/RaBitQ quantization, filtered ANN search, memory-mapped storage, and a stdio MCP server directly inside your application process.
+`Glacier.Vector` (`v2.1.0`) is an embedded vector similarity and quantization engine for `.NET 10+`. Instead of standing up an external vector service or marshaling float arrays across HTTP, you get exact scans, HNSW, Vamana/DiskANN, IVF-PQ, 4-bit INT4/RaBitQ quantization, filtered ANN search, memory-mapped storage, and a stdio MCP server directly inside your application process.
 
-Its compute layer dispatches `Vector512`, AVX2 `dp4a`/FMA, `Vector128`, or heterogeneous GPU kernels via `Glacier.Gpu v2.0.0` across NVIDIA CUDA PTX, AMD ROCm/HIP (`gfx1150` COv5 `.hsaco`), and Vulkan SPIR-V over contiguous storage chunks. Zero-allocation `HnswVectorIndex` and `VamanaVectorIndex` queries run with `0 B` heap allocations via `[ThreadStatic]` scratch heaps, while `CsvSvdMipsIndex` certifies `100.0%` exact top-K inner-product recall while pruning `99.5%–99.8%` of rows.
+Its compute layer dispatches `Vector512`, AVX2 `dp4a`/FMA, ARM64 NEON (`AdvSimd` / `Vector128`), or heterogeneous GPU kernels via `Glacier.Gpu v2.1.0` across NVIDIA CUDA PTX, AMD ROCm/HIP (`gfx1150` COv5 `.hsaco`), Vulkan SPIR-V, and Apple Silicon Metal 4 (`Apple11` zero-copy UMA via `MetalVectorBackend`) over contiguous storage chunks. Zero-allocation `HnswVectorIndex` and `VamanaVectorIndex` queries run with `0 B` heap allocations via `[ThreadStatic]` scratch heaps, while `CsvSvdMipsIndex` certifies `100.0%` exact top-K inner-product recall while pruning `99.5%–99.8%` of rows.
 
 ![Glacier.Vector Overview](assets/overview.jpg)
 
@@ -51,12 +51,12 @@ int found = hnsw.Search(query, hnswHits, efSearch: 64);
 - **Exact & Approximate Indexes:** Choose parallel exact search (`VectorIndex`), certified Cauchy-Schwarz branch-and-bound MIPS (`CsvSvdMipsIndex`), zero-alloc HNSW (`HnswVectorIndex`), DiskANN/Vamana (`VamanaVectorIndex` with `RobustPrune` & beam search), 32x-compressed IVF-PQ (`IvfPqIndex` with `TrainEMeans`), or 8x-compressed INT4/bit-plane `PopCount` (`Int4QuantizedIndex`).
 - **Filtered ANN & Online Compaction:** Run inline pre-filtered and adaptive bitmask post-filtered queries (`SearchFiltered`), soft-delete vectors (`Delete`), and reclaim space with zero-downtime `Compact()`.
 - **Flexible Storage (`IVectorStorage`):** Store vectors in chunked RAM (`InMemoryVectorStorage`), crash-recoverable OS virtual memory (`MmfVectorStorage`), byte-capped LRU disk pages (`PagedVectorStorage`), or packed 1-bit codes (`BinaryVectorStorage`).
-- **SIMD & Heterogeneous GPU (`Glacier.Gpu v2.0.0`):** Accelerate FP32, INT8, UINT4, and Hadamard-rotated 1-bit RaBitQ similarities via AVX-512 / AVX2, or dispatch VRAM-cached scans across NVIDIA CUDA (`GpuTarget.Nvidia`), AMD ROCm/HIP (`GpuTarget.Amd`, COv5 `.hsaco`), universal Vulkan (`GpuTarget.Vulkan`), and `GpuTarget.DualGpu`.
+- **SIMD & Heterogeneous GPU (`Glacier.Gpu v2.1.0`):** Accelerate FP32, INT8, UINT4, and Hadamard-rotated 1-bit RaBitQ similarities via AVX-512 / AVX2 / ARM64 NEON, or dispatch cached device scans across NVIDIA CUDA (`GpuTarget.Nvidia`), AMD ROCm/HIP (`GpuTarget.Amd`, COv5 `.hsaco`), universal Vulkan (`GpuTarget.Vulkan`), Apple Silicon Metal 4 (`GpuTarget.Metal`, `Apple11` UMA), and `GpuTarget.DualGpu`.
 - **Native AOT MCP Host (`Glacier.Vector.Host`):** Expose `add_vector`, `search_vectors`, and `ping` over stdio JSON-RPC 2.0 with `IsAotCompatible`, `EnableTrimAnalyzer`, `EnableAotAnalyzer`, and zero reflection.
 
-## Benchmarks
+## Benchmarks (`v2.1.0`)
 
-Measured in `Release` on AMD Ryzen AI 9 HX 370 (Zen 5, AVX-512) + NVIDIA RTX 4060 Laptop GPU (`.NET 10.0.15`):
+Measured in `Release` on Windows 11 (`AMD Ryzen AI 9 HX 370` Zen 5 AVX-512, `NVIDIA RTX 4060 Laptop GPU`, `AMD Radeon 890M`) and macOS 27.3 (`Apple M6` 12C ARM64 NEON, Metal 4 `Apple11`, `32 GiB` UMA):
 
 | Workload | Scope | Measured Result | Notes |
 | :--- | :--- | ---: | :--- |
@@ -68,6 +68,7 @@ Measured in `Release` on AMD Ryzen AI 9 HX 370 (Zen 5, AVX-512) + NVIDIA RTX 406
 | `Int4QuantizedIndex.Search` (8x INT4) | `2k x 128D` (`HadamardRotated`) | `25.2 us/q` (`39,717 QPS`) | `ScalarAffine`: `37.1 us/q`; `BitPlanePopcount`: `44.1 us/q` |
 | `HnswVectorIndex.SearchFiltered` | `2k x 128D` (`2%` vs `50%` selectivity) | `5.7 us/q` vs `103.8 us/q` | Bitmask direct scan vs inline pre-filter |
 | Chunk Scan (`100k x 1536D`, cached) | CUDA / Vulkan / AMD-HIP (`gfx1150`) | `3.06 ms` / `2.80 ms` / `7.77 ms` | CUDA `dp4a` INT8: `0.81 ms`; CPU INT8: `2.38 ms` |
+| Apple M6 Metal 4 Cached UMA (`N=32,768, D=128`) | INT8 Dot / FP32 Dot (auto split-K) / FP32 L2 | **205.76** / **165.04** / **151.53 M vec/s** | `0.159` / `0.199` / `0.216 ms` (`84.50` / `77.58 GB/s` FP32) |
 
 ## Go Deeper
 
