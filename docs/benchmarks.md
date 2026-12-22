@@ -1,13 +1,11 @@
-# Glacier.Vector Benchmarks
+# Glacier.Vector Benchmarks (`v2.1.0`)
 
-All measurements below were captured directly from `Glacier.Vector.Benchmarks` in Release mode without external or approximated competitor numbers.
+All measurements below were captured directly from `Glacier.Vector.Benchmarks` and the Apple Silicon M6 hardware suite in Release mode without external or approximated competitor numbers.
 
-## Test Environment
+## Test Environments
 
-- **CPU:** AMD Ryzen AI 9 HX 370 w/ Radeon 890M (12 physical cores / 24 logical threads, Zen 5, AVX-512)
-- **GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6) & AMD Radeon 890M Integrated GPU (RDNA 3.5, `gfx1150`, Wave32)
-- **Memory & OS:** 31 GB RAM, Microsoft Windows NT `10.0.26300.0`
-- **Runtime:** `.NET 10.0.16` (`.NET SDK 11.0.100`)
+- **Windows 11 Workstation:** AMD Ryzen AI 9 HX 370 w/ Radeon 890M (12 physical cores / 24 logical threads, Zen 5, AVX-512), NVIDIA GeForce RTX 4060 Laptop GPU (8 GB GDDR6) & AMD Radeon 890M Integrated GPU (RDNA 3.5, `gfx1150`, Wave32), 31 GB RAM, Microsoft Windows NT `10.0.26300.0`, `.NET 10.0.16` (`.NET SDK 11.0.100`).
+- **Apple Silicon M6 Mac Mini:** Apple M6 (12 cores: 2 Super + 4 Performance + 6 Efficiency, `AdvSimd.Arm64`), 12-core Apple M6 GPU (`MTLGPUFamilyApple11`, `SupportsMetal4=True`), `32 GiB` Unified Memory (`MTLResourceStorageModeShared`), `macOS 27.3.0` (`Arm64`), `.NET 10.0.16` (Release Arm64).
 - **Command:**
 
 ```bash
@@ -78,7 +76,7 @@ Measured across `24` structured queries (`topK = 10`) comparing exact `VectorInd
 | `250,000 x 384D` (`r=48, K=512`) | `0.40 s` | `9.55 ms` | **1.41 ms** | **6.79x** | `99.8%` (`512` rows) | **24/24 (100.0%)** |
 | `250,000 x 768D` (`r=64, K=512`) | `1.34 s` | `12.68 ms` | **2.61 ms** | **4.86x** | `99.8%` (`541` rows) | **24/24 (100.0%)** |
 
-## 8. Glacier.Vector v2.0.0: Vamana, INT4, Filtered ANN, Compaction & Heterogeneous GPU (`--v2`)
+## 8. Vamana, INT4, Filtered ANN, Compaction & Heterogeneous GPU (`--v2`)
 
 Measured in `Release` mode (`.NET 10.0.16`, `dotnet run --project benchmarks/Glacier.Vector.Benchmarks/Glacier.Vector.Benchmarks.csproj -c Release -- --v2`):
 
@@ -91,6 +89,18 @@ Measured in `Release` mode (`.NET 10.0.16`, `dotnet run --project benchmarks/Gla
 | `HnswVectorIndex.SearchFiltered` (`2%` selectivity) | `2,000 x 128D` (`VectorBitmaskFilter`) | **5.7 us/q** | Adaptive direct bitmask SIMD scan |
 | `HnswVectorIndex.SearchFiltered` (`50%` selectivity) | `2,000 x 128D` (`VectorBitmaskFilter`) | `103.8 us/q` | Inline pre-filtered graph traversal |
 | `VamanaVectorIndex.Compact()` | `25%` deleted of `2,000 x 128D` (`Active=1500`) | `302.4 ms` | Shadow-rebuild zero-downtime swap |
-| Chunk Scan (`100k x 1536D`, cached VRAM) | NVIDIA CUDA (`GpuTarget.Nvidia`) | **3.06 ms** (`32.7 M vec/s`) | `Glacier.Gpu v2.0.0` `GpuBufferPool<byte>` |
+| Chunk Scan (`100k x 1536D`, cached VRAM) | NVIDIA CUDA (`GpuTarget.Nvidia`) | **3.06 ms** (`32.7 M vec/s`) | `Glacier.Gpu` `GpuBufferPool<byte>` |
 | Chunk Scan (`100k x 1536D`, cached VRAM) | AMD ROCm/HIP (`GpuTarget.Amd`, `gfx1150` COv5) | **7.77 ms** (`12.9 M vec/s`) | Wave32 Split-K `.hsaco` over LPDDR5x UMA |
 | Chunk Scan (`100k x 1536D`, cached VRAM) | Universal Vulkan (`GpuTarget.Vulkan`, RTX 4060) | **2.80 ms** (`35.7 M vec/s`) | Workgroup-cooperative SPIR-V 1.3 |
+
+## 9. Apple Silicon M6 Metal 4 Cached UMA Vector Scans (`v2.1.0`, `N=32,768, D=128`)
+
+Measured on Apple M6 Mac Mini (`MTLGPUFamilyApple11`, `32 GiB` Unified Memory, `macOS 27.3.0`, `.NET 10.0.16` Arm64 Release) via `MetalVectorBackend` (`GpuTarget.Metal`) over cached `MTLResourceStorageModeShared` UMA buffers:
+
+| Benchmark | Shape | Warmup / Iters | Median | Mean | p95 | Throughput | Bandwidth | Notes |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `int8_dot_scan` | `N=32,768, D=128` | 5 / 30 | `0.1593 ms` | `0.1515 ms` | `0.1670 ms` | **`205.76 M vec/s`** | `26.34 GB/s` | Cached UMA INT8 |
+| `dot_scan_fp32_public` | `N=32,768, D=128` | 5 / 30 | `0.1986 ms` | `0.2018 ms` | `0.2193 ms` | **`165.04 M vec/s`** | **`84.50 GB/s`** | Cached UMA `ScanChunkGpu` (auto split-K) |
+| `dot_scan_splitk_fp32` | `N=32,768, D=128` | 5 / 30 | `0.2046 ms` | `0.2030 ms` | `0.2184 ms` | **`160.20 M vec/s`** | `82.02 GB/s` | Cached UMA `splitK=true` |
+| `l2_scan_fp32` | `N=32,768, D=128` | 5 / 30 | `0.2162 ms` | `0.2121 ms` | `0.2238 ms` | **`151.53 M vec/s`** | **`77.58 GB/s`** | Cached UMA L2 `splitK=true` |
+| `dot_scan_nosplitk_fp32` | `N=32,768, D=128` | 5 / 30 | `0.2362 ms` | `0.2338 ms` | `0.2626 ms` | `138.70 M vec/s` | `71.01 GB/s` | Cached UMA `splitK=false` |

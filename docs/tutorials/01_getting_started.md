@@ -70,7 +70,7 @@ dotnet run --project samples/Glacier.Vector.Demo/Glacier.Vector.Demo.csproj -c R
 
 ## Next Steps
 
-- Continue to [Tutorial 02: Glacier.Vector v2.0.0 Deep Dive](02_v2_deep_dive.md) for zero-alloc HNSW/Vamana search, filtered ANN + `Compact()`, `Int4QuantizedIndex`, `IvfPqIndex`, and `CsvSvdMipsIndex`.
+- Continue to [Tutorial 02: Glacier.Vector v2.1.0 Deep Dive](02_v2_deep_dive.md) for zero-alloc HNSW/Vamana search, filtered ANN + `Compact()`, `Int4QuantizedIndex`, `IvfPqIndex`, and `CsvSvdMipsIndex`.
 - Read the [User Manual](../manual.md) for `VamanaVectorIndex`, `Int4QuantizedIndex`, filtered ANN search, soft-delete + `Compact()`, `MmfVectorStorage`, `PagedVectorStorage`, certified exact `CsvSvdMipsIndex`, `IvfPqIndex`, and 1-bit Hadamard/RaBitQ compression.
 - Read [MCP Server Setup](../mcp.md) to expose `add_vector` and `search_vectors` to AI assistants via `Glacier.Vector.Host`.
-- Review [Architecture](../architecture.md) for SIMD dispatch (`Vector512`, AVX2 `dp4a`), heterogeneous GPU acceleration (`Glacier.Gpu v2.0.0` CUDA / AMD HIP / Vulkan), and zero-allocation graph heaps.
+- Review [Architecture](../architecture.md) for SIMD dispatch (`Vector512`, AVX2 `dp4a`, ARM64 NEON), heterogeneous GPU acceleration (`Glacier.Gpu v2.1.0` CUDA / AMD HIP / Vulkan / Apple Metal 4), and zero-allocation graph heaps.
